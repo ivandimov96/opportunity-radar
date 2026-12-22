@@ -1545,3 +1545,25 @@ sending without a person.
 - "Sent" means the mail server took it. An attempt without an answer is "unknown" and is never repeated
   without first asking the mailbox whether it went out.
 - Unsubscribing is a link and a button. No sentence is added to the email's body (D55 stands).
+
+## D87. The small model researches, the strong one writes; first live figures (2026-12-22)
+
+The first paid run on the new foundations: six dental clinics in Brooklyn for a seller of custom software,
+nothing sent. $1.08 of AI in all, of which $0.57 was the worker researching by itself after it was started
+with unresearched businesses waiting (automatic research is on by default; it is now off in the two local
+workspaces, and stays on for customers).
+
+What was measured, on very few businesses:
+- Research on the strong model: $0.11 to $0.17 a business. On the small model, same pages: about $0.004,
+  with fewer observations (4 against 6) and a usable idea each time. Its weakness: wording an observation
+  as something missing. Code now keeps only what the quote supports.
+- Writing and checking: about $0.09 a business, because two of three needed a second attempt. With the
+  earlier instructions every email came out at 78 to 81 words and was refused; with a target of 50 to 65
+  all three were within the limit.
+- The independent check, run live for the first time, held four emails for claims the research did not
+  support. Two of three emails ended ready to send.
+- Two of six clinics show no email address; one was a chain.
+
+Decided: research defaults to the small model (`AI_INVESTIGATE_MODEL` overrides it). The writer's target
+is 50 to 65 words; the refusal stays at 45 and 75. Prices are not set until the share of businesses that
+can be written to is measured in more than one trade.
