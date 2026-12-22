@@ -1,6 +1,6 @@
 /** Read-side queries for the Outreach screens and the dashboard. Businesses and what hangs off them (emails, replies, stages) and batches are read for the acting workspace only. */
 import { and, desc, eq, gte, inArray, isNull, ne, notInArray, sql, lte, type AnyColumn } from "drizzle-orm";
-import { getDb } from "@/db/client";
+import { getDb, firstRow } from "@/db/client";
 import { businesses, campaigns, emailEvents, inboundEmails, observations, opportunities, facts, outreachDrafts, prospects } from "@/db/schema";
 import { suppressionFor } from "@/lib/email/suppression";
 import { getSettings } from "@/lib/settings";
@@ -50,8 +50,7 @@ export async function outreachOverview() {
     .innerJoin(businesses, eq(businesses.id, outreachDrafts.businessId))
     .leftJoin(prospects, eq(prospects.businessId, businesses.id))
     .where(and(ne(outreachDrafts.status, "archived"), mine))
-    .orderBy(desc(sql`coalesce(${businesses.priority}, 0)`), outreachDrafts.createdAt)
-    .all();
+    .orderBy(desc(sql`coalesce(${businesses.priority}, 0)`), outreachDrafts.createdAt);
   const byTab: Record<OutreachTab, typeof rows> = { ready: [], review: [], blocked: [], excluded: [], sent: [] };
   for (const r of rows) {
     const t = placeOf(r.draft, r.business);
@@ -65,8 +64,7 @@ export async function outreachOverview() {
     .from(businesses)
     .where(and(mine, eq(businesses.status, "profiled"), inArray(businesses.verdict, ["qualified", "no_contact"]), isNull(businesses.email), notInArray(businesses.id, withDraft)))
     .orderBy(desc(sql`coalesce(${businesses.priority}, ${businesses.leadScore}, 0)`))
-    .limit(100)
-    .all();
+    .limit(100);
   // Qualified with an address, email not written yet (being written, or waiting for the AI budget or key).
   const pendingWrite = Number(
     (
@@ -74,7 +72,7 @@ export async function outreachOverview() {
         .select({ n: sql<number>`count(*)` })
         .from(businesses)
         .where(and(mine, eq(businesses.verdict, "qualified"), eq(businesses.status, "profiled"), sql`${businesses.email} is not null`, notInArray(businesses.id, withDraft)))
-        .get()
+        .then(firstRow)
     )?.n ?? 0,
   );
   const counts = {
@@ -95,18 +93,18 @@ export async function outreachOverview() {
 /** One email with everything needed to judge it: the business, the idea behind it, the evidence, and its neighbours in the queue. */
 export async function draftDetail(id: string) {
   const db = await getDb();
-  const draft = await db.select().from(outreachDrafts).where(eq(outreachDrafts.id, id)).get();
+  const draft = await db.select().from(outreachDrafts).where(eq(outreachDrafts.id, id)).then(firstRow);
   if (!draft) return null;
   // An email belongs to the workspace of its business: one written for another workspace's business is "not found".
-  const business = await db.select().from(businesses).where(and(eq(businesses.id, draft.businessId), eq(businesses.workspaceId, await workspaceId()))).get();
+  const business = await db.select().from(businesses).where(and(eq(businesses.id, draft.businessId), eq(businesses.workspaceId, await workspaceId()))).then(firstRow);
   if (!business) return null;
-  const prospect = (await db.select().from(prospects).where(eq(prospects.businessId, business.id)).get()) ?? null;
+  const prospect = (await db.select().from(prospects).where(eq(prospects.businessId, business.id)).then(firstRow)) ?? null;
   const [factRows, obsRows, opps, events, inbound] = await Promise.all([
-    db.select().from(facts).where(eq(facts.businessId, business.id)).all(),
-    db.select().from(observations).where(eq(observations.businessId, business.id)).all(),
-    db.select().from(opportunities).where(eq(opportunities.businessId, business.id)).orderBy(opportunities.rank).all(),
-    db.select().from(emailEvents).where(eq(emailEvents.draftId, id)).orderBy(emailEvents.createdAt).all(),
-    db.select().from(inboundEmails).where(eq(inboundEmails.draftId, id)).orderBy(inboundEmails.receivedAt).all(),
+    db.select().from(facts).where(eq(facts.businessId, business.id)),
+    db.select().from(observations).where(eq(observations.businessId, business.id)),
+    db.select().from(opportunities).where(eq(opportunities.businessId, business.id)).orderBy(opportunities.rank),
+    db.select().from(emailEvents).where(eq(emailEvents.draftId, id)).orderBy(emailEvents.createdAt),
+    db.select().from(inboundEmails).where(eq(inboundEmails.draftId, id)).orderBy(inboundEmails.receivedAt),
   ]);
   const opportunity = opps.find((o) => o.role === "primary") ?? opps[0] ?? null;
   const pack = buildEvidencePack(factRows, obsRows, opportunity);
@@ -119,7 +117,7 @@ export async function draftDetail(id: string) {
   const prev = index > 0 ? overview[index - 1].draft.id : null;
   const next = index >= 0 && index < overview.length - 1 ? overview[index + 1].draft.id : null;
   // For an answer: the reply it answers.
-  const answered = draft.inboundId ? ((await db.select().from(inboundEmails).where(and(eq(inboundEmails.id, draft.inboundId), eq(inboundEmails.businessId, business.id))).get()) ?? null) : null;
+  const answered = draft.inboundId ? ((await db.select().from(inboundEmails).where(and(eq(inboundEmails.id, draft.inboundId), eq(inboundEmails.businessId, business.id))).then(firstRow)) ?? null) : null;
   return { draft, business, prospect, opportunity, pack, settings, suppression, events, inbound, answered, tab, position: index >= 0 ? { index: index + 1, total: overview.length } : null, prev, next };
 }
 
@@ -132,8 +130,7 @@ export async function campaignHistory(limit = 12) {
     .leftJoin(outreachDrafts, eq(outreachDrafts.campaignId, campaigns.id))
     .where(and(eq(campaigns.workspaceId, await workspaceId()), ne(campaigns.status, "open")))
     .groupBy(campaigns.id, outreachDrafts.status)
-    .orderBy(desc(campaigns.sentAt))
-    .all();
+    .orderBy(desc(campaigns.sentAt));
   const map = new Map<string, { id: string; name: string; status: string; sentAt: string | null; counts: Record<string, number> }>();
   for (const r of rows) {
     const c = map.get(r.id) ?? { id: r.id, name: r.name, status: r.status, sentAt: r.sentAt, counts: {} };
@@ -157,13 +154,13 @@ export async function funnelForPeriod(range: { fromIso: string | null; toIso: st
   const ws = eq(businesses.workspaceId, await workspaceId());
   const mine = businessIdsOf(db, await workspaceId());
   const [found, researched, qualified, contacted, replied, meetings, won] = await Promise.all([
-    count(db.select({ n: sql<number>`count(*)` }).from(businesses).where(and(ws, within(businesses.createdAt))).get()),
-    count(db.select({ n: sql<number>`count(*)` }).from(businesses).where(and(ws, eq(businesses.status, "profiled"), within(businesses.investigatedAt))).get()),
-    count(db.select({ n: sql<number>`count(*)` }).from(businesses).where(and(ws, eq(businesses.verdict, "qualified"), within(businesses.investigatedAt))).get()),
-    count(db.select({ n: sql<number>`count(distinct ${outreachDrafts.businessId})` }).from(outreachDrafts).where(and(inArray(outreachDrafts.businessId, mine), eq(outreachDrafts.step, 0), inArray(outreachDrafts.status, ["sent", "bounced"]), within(outreachDrafts.sentAt))).get()),
-    count(db.select({ n: sql<number>`count(distinct ${inboundEmails.businessId})` }).from(inboundEmails).where(and(inArray(inboundEmails.businessId, mine), eq(inboundEmails.kind, "reply"), within(inboundEmails.receivedAt))).get()),
-    count(db.select({ n: sql<number>`count(*)` }).from(prospects).where(and(inArray(prospects.businessId, mine), inArray(prospects.stage, ["meeting_scheduled", "proposal_sent", "won"]), within(prospects.updatedAt))).get()),
-    count(db.select({ n: sql<number>`count(*)` }).from(prospects).where(and(inArray(prospects.businessId, mine), eq(prospects.stage, "won"), within(prospects.updatedAt))).get()),
+    count(db.select({ n: sql<number>`count(*)` }).from(businesses).where(and(ws, within(businesses.createdAt))).then(firstRow)),
+    count(db.select({ n: sql<number>`count(*)` }).from(businesses).where(and(ws, eq(businesses.status, "profiled"), within(businesses.investigatedAt))).then(firstRow)),
+    count(db.select({ n: sql<number>`count(*)` }).from(businesses).where(and(ws, eq(businesses.verdict, "qualified"), within(businesses.investigatedAt))).then(firstRow)),
+    count(db.select({ n: sql<number>`count(distinct ${outreachDrafts.businessId})` }).from(outreachDrafts).where(and(inArray(outreachDrafts.businessId, mine), eq(outreachDrafts.step, 0), inArray(outreachDrafts.status, ["sent", "bounced"]), within(outreachDrafts.sentAt))).then(firstRow)),
+    count(db.select({ n: sql<number>`count(distinct ${inboundEmails.businessId})` }).from(inboundEmails).where(and(inArray(inboundEmails.businessId, mine), eq(inboundEmails.kind, "reply"), within(inboundEmails.receivedAt))).then(firstRow)),
+    count(db.select({ n: sql<number>`count(*)` }).from(prospects).where(and(inArray(prospects.businessId, mine), inArray(prospects.stage, ["meeting_scheduled", "proposal_sent", "won"]), within(prospects.updatedAt))).then(firstRow)),
+    count(db.select({ n: sql<number>`count(*)` }).from(prospects).where(and(inArray(prospects.businessId, mine), eq(prospects.stage, "won"), within(prospects.updatedAt))).then(firstRow)),
   ]);
   return { found, researched, qualified, contacted, replied, meetings, won };
 }
@@ -174,14 +171,14 @@ export async function dashboardData() {
   const mine = businessIdsOf(db, ws);
   const n = async (table: "businesses" | "drafts" | "inbound", where: ReturnType<typeof sql>) => {
     const q = table === "businesses" ? db.select({ n: sql<number>`count(*)` }).from(businesses).leftJoin(prospects, eq(prospects.businessId, businesses.id)).where(and(eq(businesses.workspaceId, ws), where)) : table === "drafts" ? db.select({ n: sql<number>`count(*)` }).from(outreachDrafts).where(and(inArray(outreachDrafts.businessId, mine), where)) : db.select({ n: sql<number>`count(*)` }).from(inboundEmails).where(and(inArray(inboundEmails.businessId, mine), where));
-    return Number((await q.get())?.n ?? 0);
+    return Number((await q.then(firstRow))?.n ?? 0);
   };
   const monthStart = new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString();
-  const stageRows = await db.select({ stage: prospects.stage, n: sql<number>`count(*)` }).from(prospects).where(inArray(prospects.businessId, mine)).groupBy(prospects.stage).all();
+  const stageRows = await db.select({ stage: prospects.stage, n: sql<number>`count(*)` }).from(prospects).where(inArray(prospects.businessId, mine)).groupBy(prospects.stage);
   const stage = Object.fromEntries(stageRows.map((r) => [r.stage, Number(r.n)])) as Record<string, number>;
   const total = stageRows.reduce((s, r) => s + Number(r.n), 0);
   const contactedEver = await n("drafts", sql`${outreachDrafts.step} = 0 and ${outreachDrafts.status} in ('sent', 'bounced')`);
-  const repliedBusinesses = Number((await db.select({ n: sql<number>`count(distinct ${inboundEmails.businessId})` }).from(inboundEmails).where(and(eq(inboundEmails.kind, "reply"), inArray(inboundEmails.businessId, mine))).get())?.n ?? 0);
+  const repliedBusinesses = Number((await db.select({ n: sql<number>`count(distinct ${inboundEmails.businessId})` }).from(inboundEmails).where(and(eq(inboundEmails.kind, "reply"), inArray(inboundEmails.businessId, mine))).then(firstRow))?.n ?? 0);
   const overview = await outreachOverview();
   const openReplies = await db
     .select({ inbound: inboundEmails, business: { id: businesses.id, name: businesses.name } })
@@ -189,16 +186,14 @@ export async function dashboardData() {
     .innerJoin(businesses, eq(businesses.id, inboundEmails.businessId))
     .where(and(eq(businesses.workspaceId, ws), eq(inboundEmails.kind, "reply"), isNull(inboundEmails.handledAt)))
     .orderBy(desc(inboundEmails.receivedAt))
-    .limit(8)
-    .all();
+    .limit(8);
   const dueActions = await db
     .select({ business: { id: businesses.id, name: businesses.name }, nextAction: prospects.nextAction, nextActionAt: prospects.nextActionAt, stage: prospects.stage })
     .from(prospects)
     .innerJoin(businesses, eq(businesses.id, prospects.businessId))
     .where(and(eq(businesses.workspaceId, ws), sql`${prospects.nextAction} is not null`, notInArray(prospects.stage, ["won", "lost"])))
     .orderBy(prospects.nextActionAt)
-    .limit(8)
-    .all();
+    .limit(8);
   return {
     total,
     researched: await n("businesses", sql`${businesses.status} = 'profiled'`),
@@ -217,6 +212,6 @@ export async function dashboardData() {
     won: stage.won ?? 0,
     openReplies,
     dueActions,
-    repliesThisMonth: Number((await db.select({ n: sql<number>`count(*)` }).from(inboundEmails).where(and(inArray(inboundEmails.businessId, mine), eq(inboundEmails.kind, "reply"), gte(inboundEmails.receivedAt, monthStart))).get())?.n ?? 0),
+    repliesThisMonth: Number((await db.select({ n: sql<number>`count(*)` }).from(inboundEmails).where(and(inArray(inboundEmails.businessId, mine), eq(inboundEmails.kind, "reply"), gte(inboundEmails.receivedAt, monthStart))).then(firstRow))?.n ?? 0),
   };
 }

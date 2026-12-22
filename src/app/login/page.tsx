@@ -5,11 +5,14 @@ import { AuthFrame, FormError, SignInButtons } from "@/components/auth-frame";
 import { redirect } from "next/navigation";
 import { PasswordField } from "@/components/password-field";
 import { currentUser, landingAfterSignIn } from "@/lib/auth";
+import { formMemory } from "../form-memory";
 
 export const metadata: Metadata = { title: "Sign in" };
 
-export default async function LoginPage({ searchParams }: { searchParams: Promise<{ error?: string; email?: string; next?: string }> }) {
+export default async function LoginPage({ searchParams }: { searchParams: Promise<{ error?: string; next?: string }> }) {
   const sp = await searchParams;
+  // What was typed before an error comes back from a cookie of this browser, never from the page's address.
+  const typed = await formMemory();
   // Someone who really is signed in has no use for this page.
   const user = await currentUser();
   if (user) redirect(await landingAfterSignIn(user));
@@ -31,18 +34,18 @@ export default async function LoginPage({ searchParams }: { searchParams: Promis
           <label className="label" htmlFor="email">
             Email
           </label>
-          <input className="input" id="email" name="email" type="email" autoComplete="email" required defaultValue={sp.email ?? ""} autoFocus={!sp.email} />
+          <input className="input" id="email" name="email" type="email" autoComplete="email" required defaultValue={typed.email} autoFocus={!typed.email} />
         </div>
         <div>
           <div className="flex items-baseline justify-between gap-3">
             <label className="label" htmlFor="password">
               Password
             </label>
-            <Link href={`/forgot-password${sp.email ? `?email=${encodeURIComponent(sp.email)}` : ""}`} className="text-xs font-medium">
+            <Link href="/forgot-password" className="text-xs font-medium">
               Forgot your password?
             </Link>
           </div>
-          <PasswordField autoComplete="current-password" autoFocus={Boolean(sp.email)} />
+          <PasswordField autoComplete="current-password" autoFocus={Boolean(typed.email)} />
         </div>
         <button className="btn btn-primary btn-lg w-full">Sign in</button>
       </form>

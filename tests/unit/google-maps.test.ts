@@ -7,7 +7,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { resetEnv, useTempDb } from "../helpers";
 import { _setSerperFetch, fetchMapsPage, googleMapsProvider, googleQueriesFor, mapPosition, resultToCandidate, splitAddress, zoomFor, type SerperPlace } from "@/lib/discovery/google-maps";
-import { recordUsage, usageTotal } from "@/lib/discovery/usage";
+import { usageTotal } from "@/lib/discovery/usage";
 import { ProviderError } from "@/lib/discovery/types";
 
 const listing = (i: number, over: Partial<SerperPlace> = {}): SerperPlace => ({
@@ -146,18 +146,22 @@ describe("google maps provider (Serper)", () => {
   });
 
   it("refuses to fetch once the credit budget is reached, and keeps what it has when the budget runs out mid-search", async () => {
-    await recordUsage("serper", 2500);
+    // The credits are counted in the cost ledger: what is spent or set aside there is what is gone.
+    const { reserve, settle } = await import("@/lib/spend/ledger");
+    const spend = async (credits: number) => settle(await reserve({ kind: "search", unit: "credits", key: `spent-${credits}`, amount: credits, limit: 2500, period: null, provider: "serper", pricingVersion: "synthetic-1" }), credits);
+    await spend(2500);
     transport(() => json(200, page([listing(1)])));
     await expect(googleMapsProvider.discover(query())).rejects.toThrow(/credit budget reached \(2500\/2500/);
     expect(calls.length).toBe(0);
 
+    // Room for exactly one more page (a page is set aside at its dearest, three credits): the second is not fetched.
     await useTempDb();
-    await recordUsage("serper", 2499);
+    await spend(2497);
     transport(() => json(200, page(Array.from({ length: 20 }, (_, i) => listing(i + 1)))));
     const r = await googleMapsProvider.discover(query());
     expect(calls.length).toBe(1);
     expect(r.candidates).toHaveLength(20);
-    expect(r.notes.join("\n")).toMatch(/Stopped early: Serper credit budget reached \(2500\/2500/);
+    expect(r.notes.join("\n")).toMatch(/Stopped early: Serper credit budget reached \(\d+\/2500/);
   });
 
   it("treats an empty answer as a result that still costs a credit, and surfaces key, rate-limit and other errors", async () => {

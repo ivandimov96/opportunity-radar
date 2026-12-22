@@ -1,5 +1,5 @@
 allowBuilds:
-  better-sqlite3: true
+  better-sqlite3: false
   esbuild: true
 overrides:
   vite: ^7.3.7

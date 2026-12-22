@@ -5,8 +5,8 @@
  * affects another.
  */
 import { and, desc, eq, inArray, ne } from "drizzle-orm";
-import { getDb } from "@/db/client";
-import { businesses, facts, inboundEmails, investigations, observations, opportunities, outreachDrafts, pages, prospects, searches } from "@/db/schema";
+import { getDb, firstRow, batch, type Tx } from "@/db/client";
+import { businesses, evidence, facts, inboundEmails, investigations, observations, opportunities, outreachDrafts, pages, prospects, searches } from "@/db/schema";
 import { getConfig } from "@/lib/config";
 import { runDiscovery, type RunOutcome } from "@/lib/discovery/engine";
 import { investigateWithModel, AiRefusalError, AiSpendLimitError, AiUnavailableError } from "@/lib/ai";
@@ -19,13 +19,16 @@ import { hasBlock } from "@/lib/outreach/validate";
 import { isWrittenStep, STEP, stepLabel, stepNoun, type WrittenStep } from "@/lib/outreach/steps";
 import { openCampaign } from "@/lib/outreach/campaigns";
 import { getSettings } from "@/lib/settings";
-import { sellerOf } from "@/lib/seller";
+import { sellerForBusiness } from "@/lib/offer-versions";
 import { newId, nowIso } from "@/lib/ids";
 import { createHash } from "node:crypto";
 import { crawlStaged, type CrawlResult, type StagedCrawlResult } from "@/lib/research/crawl";
 import { detectFacts, isVendorEmail, type DetectedFact } from "@/lib/research/detect";
 import { isFirecrawlConfigured, scrapePage } from "@/lib/research/firecrawl";
-import { creditsUsedThisMonth, loadStoredPages } from "@/lib/research/stored";
+import { loadStoredPages } from "@/lib/research/stored";
+import { budgetState, spendPeriod } from "@/lib/spend/ledger";
+import { EXTRACTION_VERSION, locateQuote, textDigest } from "@/lib/research/evidence";
+import { evidenceThatHolds } from "@/lib/research/evidence-store";
 import { UsageLimitError, assertRoom, count as countUsage, countOrRefuse } from "@/lib/usage";
 import { footprintFacts } from "@/lib/research/footprint";
 import { findWebsite } from "@/lib/discovery/find-website";
@@ -59,7 +62,7 @@ export class RetryableError extends Error {}
 export async function handleDiscoverSearch(job: JobRow, progress: ProgressFn, signal: AbortSignal = new AbortController().signal) {
   const db = await getDb();
   const searchId = String(job.payload.searchId);
-  const search = await db.select().from(searches).where(and(eq(searches.id, searchId), eq(searches.workspaceId, await workspaceId()))).get();
+  const search = await db.select().from(searches).where(and(eq(searches.id, searchId), eq(searches.workspaceId, await workspaceId()))).then(firstRow);
   if (!search) throw new NonRetryableError(`Search ${searchId} not found`);
   // A search counts against the plan when it starts (a retry of the same job is the same search).
   if (job.attempts <= 1) {
@@ -67,11 +70,11 @@ export async function handleDiscoverSearch(job: JobRow, progress: ProgressFn, si
       await countOrRefuse("searches");
     } catch (err) {
       if (!(err instanceof UsageLimitError)) throw err;
-      await db.update(searches).set({ status: "failed", error: err.message, updatedAt: nowIso() }).where(eq(searches.id, searchId)).run();
+      await db.update(searches).set({ status: "failed", error: err.message, updatedAt: nowIso() }).where(eq(searches.id, searchId));
       throw new NonRetryableError(err.message);
     }
   }
-  await db.update(searches).set({ status: "running", updatedAt: nowIso(), error: null }).where(eq(searches.id, searchId)).run();
+  await db.update(searches).set({ status: "running", updatedAt: nowIso(), error: null }).where(eq(searches.id, searchId));
   const filters = filtersOf(search);
   const t0 = Date.now();
   let run: RunOutcome;
@@ -79,7 +82,7 @@ export async function handleDiscoverSearch(job: JobRow, progress: ProgressFn, si
     run = await runDiscovery(db, search, { signal, onProgress: (m) => progress({ message: m }) });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    await db.update(searches).set({ status: "failed", error: msg, updatedAt: nowIso() }).where(eq(searches.id, searchId)).run();
+    await db.update(searches).set({ status: "failed", error: msg, updatedAt: nowIso() }).where(eq(searches.id, searchId));
     throw err;
   }
   const { stats, errors } = run;
@@ -105,14 +108,13 @@ export async function handleDiscoverSearch(job: JobRow, progress: ProgressFn, si
 
   const anySuccess = Object.values(stats.providerResults).some((r) => !r.error);
   if (!anySuccess && run.retryable && job.attempts < job.maxAttempts) {
-    await db.update(searches).set({ stats, status: "queued", error: run.retryable.message, updatedAt: nowIso() }).where(eq(searches.id, searchId)).run();
+    await db.update(searches).set({ stats, status: "queued", error: run.retryable.message, updatedAt: nowIso() }).where(eq(searches.id, searchId));
     throw run.retryable;
   }
   await db
     .update(searches)
     .set({ status: anySuccess || stats.total > 0 ? "done" : "failed", stats, error: errors.length ? errors.join("; ") : null, updatedAt: nowIso() })
-    .where(eq(searches.id, searchId))
-    .run();
+    .where(eq(searches.id, searchId));
   if (!anySuccess && stats.total === 0) throw new NonRetryableError(errors.join("; ") || "No source produced results");
 }
 
@@ -138,7 +140,7 @@ export async function enqueueInvestigation(businessId: string, mode: Investigate
   // The plan's monthly research allowance: nothing is queued beyond it (the caller decides what to say).
   await assertRoom("research");
   const db = await getDb();
-  await db.update(businesses).set({ status: "queued", statusMessage: mode === "reanalyze" ? "Waiting to re-analyze stored pages" : "Waiting to be investigated", updatedAt: nowIso() }).where(eq(businesses.id, businessId)).run();
+  await db.update(businesses).set({ status: "queued", statusMessage: mode === "reanalyze" ? "Waiting to re-analyze stored pages" : "Waiting to be investigated", updatedAt: nowIso() }).where(eq(businesses.id, businessId));
   return enqueueJob("investigate_business", { businessId, mode }, { idempotencyKey: `investigate:${businessId}` });
 }
 
@@ -150,10 +152,12 @@ async function requireFirecrawl(setStatus: (status: string, message: string) => 
     await setStatus("failed", NEEDS_FIRECRAWL);
     throw new NonRetryableError(NEEDS_FIRECRAWL);
   }
+  // The product's budget for reading websites, over every workspace (the cost ledger). Said here, before the
+  // business is marked as being researched; each call is set aside against it again when it goes out.
   const budget = getConfig().FIRECRAWL_MONTHLY_CREDIT_BUDGET;
-  const used = await creditsUsedThisMonth();
-  if (used.credits >= budget) {
-    const msg = `Firecrawl monthly credit budget reached (${used.credits} of ${budget} since ${used.since.slice(0, 10)}); raise FIRECRAWL_MONTHLY_CREDIT_BUDGET or wait for the renewal`;
+  const used = (await budgetState("crawl", spendPeriod())).counted;
+  if (used >= budget) {
+    const msg = `The monthly budget for reading websites is used up (${used} of ${budget} credits spent or set aside); it renews next month, or raise FIRECRAWL_MONTHLY_CREDIT_BUDGET`;
     await setStatus("failed", msg);
     throw new NonRetryableError(msg);
   }
@@ -164,13 +168,14 @@ export async function markJobTimedOut(job: JobRow, message: string) {
   const db = await getDb();
   if (job.type === "investigate_business") {
     const businessId = String(job.payload.businessId);
-    await db.update(investigations).set({ status: "failed", finishedAt: nowIso(), error: message }).where(and(eq(investigations.businessId, businessId), eq(investigations.status, "running"))).run();
-    await db.update(businesses).set({ status: "failed", statusMessage: message.slice(0, 200), updatedAt: nowIso() }).where(and(eq(businesses.id, businessId), inArray(businesses.status, ["investigating", "queued"]))).run();
+    await db.update(investigations).set({ status: "failed", finishedAt: nowIso(), error: message }).where(and(eq(investigations.businessId, businessId), eq(investigations.status, "running")));
+    await db.update(businesses).set({ status: "failed", statusMessage: message.slice(0, 200), updatedAt: nowIso() }).where(and(eq(businesses.id, businessId), inArray(businesses.status, ["investigating", "queued"])));
   } else if (job.type === "discover_search") {
-    await db.update(searches).set({ status: "failed", error: message, updatedAt: nowIso() }).where(and(eq(searches.id, String(job.payload.searchId)), inArray(searches.status, ["running", "queued"]))).run();
+    await db.update(searches).set({ status: "failed", error: message, updatedAt: nowIso() }).where(and(eq(searches.id, String(job.payload.searchId)), inArray(searches.status, ["running", "queued"])));
   } else if (job.type === "send_email") {
     // The outcome is not known: never re-sent on a guess. The operator checks the Sent folder and retries if needed.
-    await db.update(outreachDrafts).set({ status: "failed", lastError: "Sending timed out and the outcome is not known. Check your Sent folder; if the email is not there, use Retry.", updatedAt: nowIso() }).where(and(eq(outreachDrafts.id, String(job.payload.draftId)), eq(outreachDrafts.status, "sending"))).run();
+    // "Retry" looks in the Sent folder first and sends only when the email is not there (retryFailed).
+    await db.update(outreachDrafts).set({ status: "failed", delivery: "unknown", lastError: "Sending timed out and the outcome is not known. Use Retry: it looks in your Sent folder first and sends only if the email is not there.", updatedAt: nowIso() }).where(and(eq(outreachDrafts.id, String(job.payload.draftId)), eq(outreachDrafts.status, "sending")));
   }
 }
 
@@ -186,7 +191,7 @@ export async function handleInvestigateBusiness(job: JobRow, progress: ProgressF
   const db = await getDb();
   const businessId = String(job.payload.businessId);
   // The job runs as the workspace it was queued in: a business of another workspace is "not found".
-  let biz = (await db.select().from(businesses).where(and(eq(businesses.id, businessId), eq(businesses.workspaceId, await workspaceId()))).get())!;
+  let biz = (await db.select().from(businesses).where(and(eq(businesses.id, businessId), eq(businesses.workspaceId, await workspaceId()))).then(firstRow))!;
   if (!biz) throw new NonRetryableError(`Business ${businessId} not found`);
   await ensureProspect(businessId);
   // Researching a business counts against the plan when it starts (a retry of the same job is the same research).
@@ -195,11 +200,11 @@ export async function handleInvestigateBusiness(job: JobRow, progress: ProgressF
       await countOrRefuse("research");
     } catch (err) {
       if (!(err instanceof UsageLimitError)) throw err;
-      await db.update(businesses).set({ status: biz.investigatedAt ? "profiled" : "new", statusMessage: err.message, updatedAt: nowIso() }).where(eq(businesses.id, businessId)).run();
+      await db.update(businesses).set({ status: biz.investigatedAt ? "profiled" : "new", statusMessage: err.message, updatedAt: nowIso() }).where(eq(businesses.id, businessId));
       throw new NonRetryableError(err.message);
     }
   }
-  const setStatus = (status: string, statusMessage: string | null, extra: Partial<typeof businesses.$inferInsert> = {}) => db.update(businesses).set({ status, statusMessage, updatedAt: nowIso(), ...extra }).where(eq(businesses.id, businessId)).run();
+  const setStatus = (status: string, statusMessage: string | null, extra: Partial<typeof businesses.$inferInsert> = {}) => db.update(businesses).set({ status, statusMessage, updatedAt: nowIso(), ...extra }).where(eq(businesses.id, businessId));
   const cfg = getConfig();
   const notes: string[] = [];
   const hints = () => ({ brand: biz.brand, reviewCount: biz.reviewCount, rating: biz.rating });
@@ -226,9 +231,9 @@ export async function handleInvestigateBusiness(job: JobRow, progress: ProgressF
     }
     const website = normalizeWebsite(found.website)!;
     const lead = leadScore({ ...biz, website }, hints());
-    await db.update(businesses).set({ website, websiteDomain: websiteDomain(website), websiteSource: found.source, leadScore: lead.score, kind: lead.kind, updatedAt: nowIso() }).where(eq(businesses.id, businessId)).run();
+    await db.update(businesses).set({ website, websiteDomain: websiteDomain(website), websiteSource: found.source, leadScore: lead.score, kind: lead.kind, updatedAt: nowIso() }).where(eq(businesses.id, businessId));
     await logActivity(businessId, "system", `Website located by ${found.source === "found_search" ? "web search" : found.source === "found_email" ? "its email domain" : "domain guess"} and verified: ${website} (${found.evidence}).`, { confidence: found.confidence });
-    biz = (await db.select().from(businesses).where(eq(businesses.id, businessId)).get())!;
+    biz = (await db.select().from(businesses).where(eq(businesses.id, businessId)).then(firstRow))!;
   }
 
   // Stored pages from a recent investigation are reused instead of spending credits: automatically within
@@ -237,17 +242,28 @@ export async function handleInvestigateBusiness(job: JobRow, progress: ProgressF
   const mode = (job.payload.mode as InvestigateMode | undefined) ?? "auto";
   let stored = mode === "recrawl" ? null : await loadStoredPages(businessId, biz.website!, mode === "reanalyze" ? Number.POSITIVE_INFINITY : cfg.RESEARCH_STALE_DAYS);
   if (stored?.probeOnly && mode !== "reanalyze") stored = null;
+  // Reading and analysing are two steps of this job, and the first leaves its result behind (the page versions).
+  // A second try of the same job starts at the second step: what was read and paid for is not read again.
+  const resumed = !stored && job.attempts > 1 ? await loadStoredPages(businessId, biz.website!, 1, { since: job.createdAt }) : null;
+  if (resumed && !resumed.probeOnly) {
+    stored = resumed;
+    notes.push("Taken up again after an interrupted try: the pages already read were used, nothing was read twice");
+  }
   if (!stored) await requireFirecrawl(setStatus);
 
   await setStatus("investigating", stored ? "Re-analyzing stored pages" : "Fetching website via Firecrawl");
   const invId = newId();
   const started = Date.now();
-  await db.insert(investigations).values({ id: invId, businessId, status: "running" }).run();
+  await db.insert(investigations).values({ id: invId, businessId, status: "running" });
   await markResearching(businessId);
 
   try {
     // 1. Crawl (or reuse stored pages) and off-site footprint in parallel. A new crawl starts with the email probe.
-    const needEmail = cfg.RESEARCH_REQUIRE_EMAIL && !biz.email;
+    // Research that runs on its own stops early when the site shows no address to write to (the model call is
+    // not spent). Research a person asked for by name ("research again", "re-analyze") is done in full: a
+    // business without an email address can still be researched, and a missing contact is not "no opportunity".
+    const emailGate = cfg.RESEARCH_REQUIRE_EMAIL && mode === "auto";
+    const needEmail = emailGate && !biz.email;
     const runFootprint = (site: string) => (cfg.RESEARCH_FOOTPRINT ? footprintFacts(site, { signal }).catch((err) => ({ facts: [] as DetectedFact[], notes: [`Footprint lookups failed: ${(err as Error).message}`] })) : Promise.resolve({ facts: [] as DetectedFact[], notes: [] as string[] }));
     const runCrawl = (site: string): Promise<StagedCrawlResult> =>
       stored
@@ -257,12 +273,19 @@ export async function handleInvestigateBusiness(job: JobRow, progress: ProgressF
     notes.push(...crawl.notes, ...footprint.notes);
     signal.throwIfAborted();
     creditsUsed += crawl.credits;
+    // Each page read in this run is stored as one version of that page: written once, never changed. Facts
+    // point at these rows (pageVersions: by address, for the evidence written at the end).
+    const pageVersions = new Map<string, { id: string; text: string }>();
+    const versionOf = (p: CrawlResult["pages"][number]) => {
+      const id = newId();
+      if (p.content) pageVersions.set(p.url, { id, text: p.content.text });
+      return id;
+    };
     const savePages = async (c: CrawlResult) => {
       for (const p of c.pages)
         await db
           .insert(pages)
-          .values({ id: newId(), investigationId: invId, businessId, url: p.url, finalUrl: p.finalUrl, kind: p.kind, statusCode: p.status, title: p.content?.title ?? null, text: p.content?.text ?? null, markdown: p.markdown, html: p.rawHtml, contentHash: p.content ? createHash("sha1").update(p.content.text).digest("hex") : null, credits: p.credits, bytes: p.bytes, error: p.error, renderer: stored ? "stored" : "firecrawl" })
-          .run();
+          .values({ id: versionOf(p), investigationId: invId, businessId, url: p.url, finalUrl: p.finalUrl, kind: p.kind, statusCode: p.status, title: p.content?.title ?? null, text: p.content?.text ?? null, markdown: p.markdown, html: p.rawHtml, contentHash: p.content ? createHash("sha1").update(p.content.text).digest("hex") : null, textDigest: p.content ? textDigest(p.content.text) : null, extractionVersion: p.content ? EXTRACTION_VERSION : null, language: p.content?.lang ?? null, credits: p.credits, bytes: p.bytes, error: p.error, renderer: stored ? "stored" : "firecrawl" });
     };
     await savePages(crawl);
     if (!stored && !crawl.pages.some((p) => p.content) && cfg.RESEARCH_FIND_WEBSITE && !/robots\.txt|Blocked|bot protection/.test(crawl.pages[0]?.error ?? "")) {
@@ -277,9 +300,9 @@ export async function handleInvestigateBusiness(job: JobRow, progress: ProgressF
       if (found && websiteDomain(found.website) !== biz.websiteDomain) {
         const website = normalizeWebsite(found.website)!;
         notes.push(`Recorded website ${biz.website} is unreachable; verified current site ${website} (${found.evidence})`);
-        await db.update(businesses).set({ website, websiteDomain: websiteDomain(website), websiteSource: found.source, updatedAt: nowIso() }).where(eq(businesses.id, businessId)).run();
+        await db.update(businesses).set({ website, websiteDomain: websiteDomain(website), websiteSource: found.source, updatedAt: nowIso() }).where(eq(businesses.id, businessId));
         await logActivity(businessId, "system", `Recorded website was unreachable; located and verified ${website} by ${found.source === "found_search" ? "web search" : found.source === "found_email" ? "its email domain" : "domain guess"} (${found.evidence}).`, { previous: biz.website, confidence: found.confidence });
-        biz = (await db.select().from(businesses).where(eq(businesses.id, businessId)).get())!;
+        biz = (await db.select().from(businesses).where(eq(businesses.id, businessId)).then(firstRow))!;
         [crawl, footprint] = await Promise.all([runCrawl(website), runFootprint(website)]);
         notes.push(...crawl.notes, ...footprint.notes);
         signal.throwIfAborted();
@@ -300,16 +323,16 @@ export async function handleInvestigateBusiness(job: JobRow, progress: ProgressF
 
     // 2b. The email gate: without a public address there is nobody to write to, so the remaining pages (already
     // skipped by the probe) and the model call are not spent. Existing research on the business is left as it is.
-    if (cfg.RESEARCH_REQUIRE_EMAIL && !pickEmail(biz.email, detectedEmail?.value ?? null, biz.websiteDomain)) {
+    if (emailGate && !pickEmail(biz.email, detectedEmail?.value ?? null, biz.websiteDomain)) {
       const reason = `No public email address was found on the ${fetched.length === 1 ? "homepage" : `${fetched.length} page(s) read`}; research paused before the full analysis. Add an email to continue.`;
-      const hasFacts = Boolean(await db.select({ id: facts.id }).from(facts).where(eq(facts.businessId, businessId)).limit(1).get());
-      const writes = [
+      const hasFacts = Boolean(await db.select({ id: facts.id }).from(facts).where(eq(facts.businessId, businessId)).limit(1).then(firstRow));
+      const writes = (db: Tx) => [
         ...(hasFacts ? [] : detected.map((d) => db.insert(facts).values({ id: newId(), businessId, investigationId: invId, key: d.key, status: d.status === "unknown" ? "not_found" : d.status, value: d.value, evidenceQuote: d.evidenceQuote, sourceUrl: d.sourceUrl, method: "detected" }))),
         db.update(businesses).set({ status: "profiled", statusMessage: "No public email found; research paused", verdict: "no_contact", verdictReasons: [reason], phone: biz.phone ?? detectedPhone, email: pickEmail(biz.email, null, biz.websiteDomain), investigatedAt: nowIso(), updatedAt: nowIso() }).where(eq(businesses.id, businessId)),
         db.update(investigations).set({ status: "done", finishedAt: nowIso(), durationMs: Date.now() - started, pagesFetched: fetched.length, pagesFailed: failed.length, factsVerified: detected.filter((d) => d.status === "verified").length, creditsUsed, verdict: "no_contact", verdictReason: reason, warnings: [], notes }).where(eq(investigations.id, invId)),
       ] as const;
       signal.throwIfAborted();
-      await db.batch(writes as unknown as Parameters<typeof db.batch>[0]);
+      await batch(writes);
       await logActivity(businessId, "system", `Research paused after ${fetched.length} page(s) and ${creditsUsed} Firecrawl credit(s): no public email address found.`, { investigationId: invId });
       await syncStageWithVerdict(businessId, "no_contact");
       return;
@@ -321,7 +344,9 @@ export async function handleInvestigateBusiness(job: JobRow, progress: ProgressF
     const patterns = ruleOpportunities(asFacts(detected), playbook);
     let outcome: Awaited<ReturnType<typeof investigateWithModel>> | null = null;
     // Who the research is for: what this workspace sells and to whom, from its profile.
-    const seller = sellerOf(await getSettings());
+    // What is sold comes from the version of the offer this business is pinned to, not from Settings as they are now.
+    const { seller, offerVersionId } = await sellerForBusiness(biz, await getSettings());
+    await db.update(investigations).set({ offerVersionId }).where(eq(investigations.id, invId));
     const warnings: string[] = [];
     let model: string | null = null;
     let costUsd = 0;
@@ -334,6 +359,7 @@ export async function handleInvestigateBusiness(job: JobRow, progress: ProgressF
           // The fixed patterns are software ideas: they are candidates only for a seller who builds software.
           patterns: seller.buildsSoftware ? patterns.map((p) => ({ category: p.category, title: p.title, keys: p.supporting_fact_keys })) : [],
           seller,
+          focus: biz.researchFocus,
         });
         warnings.push(...outcome.warnings);
         model = outcome.model;
@@ -403,14 +429,30 @@ export async function handleInvestigateBusiness(job: JobRow, progress: ProgressF
     // 8. Persist atomically: replace facts, observations and opportunities for this business (one batch; see src/db/client.ts).
     const statusMessage =
       verdict === "qualified" ? `Qualified: ${primary!.o.title}` : verdict === "needs_review" ? (primary ? `Needs review: ${primary.o.title}` : "Needs review") : verdict === "not_a_fit" ? "Not a fit: no convincing opportunity" : `Insufficient evidence: ${fetched.length} page(s), ${contentVerified} verified fact(s)`;
-    const writes = [
+    // The exact words each fact rests on, with their place in the page version read in this run. A fact from
+    // the model always has them (it was refused otherwise); a detected one has them when what it found is
+    // text on the page, and none when it is a tool or a form recognised in the page's code.
+    const evidenceRows: (typeof evidence.$inferInsert)[] = [];
+    const evidenceFor = (x: { evidenceQuote: string | null; sourceUrl: string | null; quoteStart?: number; quoteEnd?: number }): { id: string | null; quote: string | null } => {
+      const page = x.sourceUrl ? pageVersions.get(x.sourceUrl) : undefined;
+      if (!page || !x.evidenceQuote) return { id: null, quote: x.evidenceQuote };
+      const at = x.quoteStart != null && x.quoteEnd != null && page.text.slice(x.quoteStart, x.quoteEnd) === x.evidenceQuote ? { start: x.quoteStart, end: x.quoteEnd, quote: x.evidenceQuote } : locateQuote(x.evidenceQuote, page.text);
+      if (!at) return { id: null, quote: x.evidenceQuote };
+      const id = newId();
+      evidenceRows.push({ id, businessId, pageId: page.id, quote: at.quote, startOffset: at.start, endOffset: at.end, textDigest: textDigest(page.text) });
+      return { id, quote: at.quote };
+    };
+    const factRows = finalFacts.map((f) => ({ f, ev: f.status === "verified" ? evidenceFor(f) : { id: null, quote: f.evidenceQuote } }));
+    const observationRows = finalObservations.map((o) => ({ o, ev: evidenceFor(o) }));
+    const writes = (db: Tx) => [
       db.delete(facts).where(eq(facts.businessId, businessId)),
-      ...finalFacts.map((f) => {
+      ...evidenceRows.map((e) => db.insert(evidence).values(e)),
+      ...factRows.map(({ f, ev }) => {
         const method = detected.some((d) => d.key === f.key && d.status === f.status && d.value === f.value) ? "detected" : "ai";
-        return db.insert(facts).values({ id: newId(), businessId, investigationId: invId, key: f.key, status: f.status, value: f.value, evidenceQuote: f.evidenceQuote, sourceUrl: f.sourceUrl, method });
+        return db.insert(facts).values({ id: newId(), businessId, investigationId: invId, key: f.key, status: f.status, value: f.value, evidenceQuote: ev.quote, evidenceId: ev.id, sourceUrl: f.sourceUrl, method });
       }),
       db.delete(observations).where(eq(observations.businessId, businessId)),
-      ...finalObservations.map((o) => db.insert(observations).values({ id: newId(), businessId, investigationId: invId, ref: o.ref, kind: o.kind, statement: o.statement, evidenceQuote: o.evidenceQuote, sourceUrl: o.sourceUrl })),
+      ...observationRows.map(({ o, ev }) => db.insert(observations).values({ id: newId(), businessId, investigationId: invId, ref: o.ref, kind: o.kind, statement: o.statement, evidenceQuote: ev.quote ?? o.evidenceQuote, evidenceId: ev.id, sourceUrl: o.sourceUrl })),
       db.delete(opportunities).where(eq(opportunities.businessId, businessId)),
       ...scored.map(({ o, score }, i) =>
         db
@@ -446,7 +488,7 @@ export async function handleInvestigateBusiness(job: JobRow, progress: ProgressF
         .where(eq(investigations.id, invId)),
     ] as const;
     signal.throwIfAborted();
-    await db.batch(writes as unknown as Parameters<typeof db.batch>[0]);
+    await batch(writes);
     await logActivity(
       businessId,
       "system",
@@ -455,12 +497,12 @@ export async function handleInvestigateBusiness(job: JobRow, progress: ProgressF
     );
     await syncStageWithVerdict(businessId, verdict);
     // An unsent email for a business the research now sets aside rests on an idea that no longer stands: withdraw it.
-    if (verdict === "not_a_fit") await db.update(outreachDrafts).set({ status: "archived", updatedAt: nowIso() }).where(and(eq(outreachDrafts.businessId, businessId), inArray(outreachDrafts.status, ["needs_review", "ready", "approved", "excluded"]))).run();
+    if (verdict === "not_a_fit") await db.update(outreachDrafts).set({ status: "archived", updatedAt: nowIso() }).where(and(eq(outreachDrafts.businessId, businessId), inArray(outreachDrafts.status, ["needs_review", "ready", "approved", "excluded"])));
     // A qualified business with a usable address gets its email written right away (Settings → Automation).
     if (verdict === "qualified") await maybeAutoDraft(businessId).catch((err) => console.warn(`[outreach] could not queue the email for ${businessId}:`, err));
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    await db.update(investigations).set({ status: "failed", finishedAt: nowIso(), durationMs: Date.now() - started, error: msg, notes, creditsUsed }).where(eq(investigations.id, invId)).run();
+    await db.update(investigations).set({ status: "failed", finishedAt: nowIso(), durationMs: Date.now() - started, error: msg, notes, creditsUsed }).where(eq(investigations.id, invId));
     await setStatus("failed", msg.slice(0, 200));
     await syncStageWithVerdict(businessId, "failed").catch(() => {});
     throw err;
@@ -505,10 +547,10 @@ export async function maybeAutoDraft(businessId: string): Promise<boolean> {
   const settings = await getSettings();
   if (!settings.autoDraft) return false;
   const db = await getDb();
-  const biz = await db.select().from(businesses).where(and(eq(businesses.id, businessId), eq(businesses.workspaceId, await workspaceId()))).get();
+  const biz = await db.select().from(businesses).where(and(eq(businesses.id, businessId), eq(businesses.workspaceId, await workspaceId()))).then(firstRow);
   if (!biz || biz.verdict !== "qualified") return false;
   if ((await contactBlockers(biz, settings)).length) return false;
-  const existing = await db.select().from(outreachDrafts).where(and(eq(outreachDrafts.businessId, businessId), eq(outreachDrafts.step, 0), ne(outreachDrafts.status, "archived"))).all();
+  const existing = await db.select().from(outreachDrafts).where(and(eq(outreachDrafts.businessId, businessId), eq(outreachDrafts.step, 0), ne(outreachDrafts.status, "archived")));
   // Already written and touched by the operator, or already on its way: leave it alone.
   if (existing.some((d) => !["needs_review", "ready"].includes(d.status) || d.editedByUser)) return false;
   await enqueueOutreach(businessId);
@@ -529,12 +571,12 @@ export async function handleGenerateOutreach(job: JobRow, progress: ProgressFn, 
   if (!isWrittenStep(rawStep)) throw new NonRetryableError(`Step ${rawStep} is not written from research`);
   const step: WrittenStep = rawStep;
   const feedback = (job.payload.feedback as string | null) ?? null;
-  const biz = await db.select().from(businesses).where(and(eq(businesses.id, businessId), eq(businesses.workspaceId, await workspaceId()))).get();
+  const biz = await db.select().from(businesses).where(and(eq(businesses.id, businessId), eq(businesses.workspaceId, await workspaceId()))).then(firstRow);
   if (!biz) throw new NonRetryableError(`Business ${businessId} not found`);
   if (!cfg.ai.enabled) throw new NonRetryableError("Writing emails needs a model key (ANTHROPIC_API_KEY). Research and review work without it.");
-  const opp = (await db.select().from(opportunities).where(and(eq(opportunities.businessId, businessId), eq(opportunities.role, "primary"))).limit(1).get()) ?? (await db.select().from(opportunities).where(eq(opportunities.businessId, businessId)).orderBy(opportunities.rank).limit(1).get());
+  const opp = (await db.select().from(opportunities).where(and(eq(opportunities.businessId, businessId), eq(opportunities.role, "primary"))).limit(1).then(firstRow)) ?? (await db.select().from(opportunities).where(eq(opportunities.businessId, businessId)).orderBy(opportunities.rank).limit(1).then(firstRow));
   if (!opp) throw new NonRetryableError("No opportunity to write about; research the business first");
-  const committed = await db.select().from(outreachDrafts).where(and(eq(outreachDrafts.businessId, businessId), inArray(outreachDrafts.status, OUTBOUND_COMMITTED))).orderBy(desc(outreachDrafts.createdAt)).all();
+  const committed = await db.select().from(outreachDrafts).where(and(eq(outreachDrafts.businessId, businessId), inArray(outreachDrafts.status, OUTBOUND_COMMITTED))).orderBy(desc(outreachDrafts.createdAt));
   const first = committed.find((d) => d.step === 0 && d.status === "sent") ?? null;
   if (step === 0 && committed.some((d) => d.step === 0)) throw new NonRetryableError("This business was already emailed; a second first email is never written");
   if (step > 0 && !first) throw new NonRetryableError(`A ${stepNoun(step)} needs a first email that was sent`);
@@ -542,20 +584,26 @@ export async function handleGenerateOutreach(job: JobRow, progress: ProgressFn, 
   const followUp = committed.find((d) => d.step === STEP.followUp && d.status === "sent") ?? null;
   if (step === STEP.lastNote && !followUp) throw new NonRetryableError("A last note comes after a follow-up that was sent");
   // A check-back answers a "not now": it needs that reply, and carries what they said.
-  const notNow = step === STEP.checkBack ? ((await db.select().from(inboundEmails).where(and(eq(inboundEmails.businessId, businessId), eq(inboundEmails.kind, "reply"))).orderBy(desc(inboundEmails.receivedAt)).limit(1).get()) ?? null) : null;
+  const notNow = step === STEP.checkBack ? ((await db.select().from(inboundEmails).where(and(eq(inboundEmails.businessId, businessId), eq(inboundEmails.kind, "reply"))).orderBy(desc(inboundEmails.receivedAt)).limit(1).then(firstRow)) ?? null) : null;
   if (step === STEP.checkBack && notNow?.classification !== "not_now") throw new NonRetryableError("A check-back is only written after a \"not now\"");
 
   // One alternative from the research, preferably of a different kind than the main idea: the follow-up may raise it.
-  const alternatives = await db.select().from(opportunities).where(and(eq(opportunities.businessId, businessId), eq(opportunities.role, "secondary"), eq(opportunities.source, "ai"))).orderBy(desc(opportunities.attractivenessScore)).all();
+  const alternatives = await db.select().from(opportunities).where(and(eq(opportunities.businessId, businessId), eq(opportunities.role, "secondary"), eq(opportunities.source, "ai"))).orderBy(desc(opportunities.attractivenessScore));
   const alternative = alternatives.find((a) => a.id !== opp.id && a.scope && a.scope !== opp.scope) ?? alternatives.find((a) => a.id !== opp.id && a.category !== opp.category) ?? null;
   const settings = await getSettings();
-  const seller = sellerOf(settings);
+  // The email is about the offer this business was found and researched for, as that offer stood then.
+  const { seller, offerVersionId } = await sellerForBusiness(biz, settings);
   const campaign = await openCampaign();
-  const [factRows, obsRows] = await Promise.all([db.select().from(facts).where(eq(facts.businessId, businessId)).all(), db.select().from(observations).where(eq(observations.businessId, businessId)).all()]);
+  const [allFacts, allObservations] = await Promise.all([db.select().from(facts).where(eq(facts.businessId, businessId)), db.select().from(observations).where(eq(observations.businessId, businessId))]);
+  // Before anything is written about them: is each quote still what its page version says? A fact whose page
+  // is gone, or whose words are no longer at their place, is left out; it comes back with the next research.
+  const holds = await evidenceThatHolds(businessId);
+  const factRows = allFacts.filter((f) => f.status !== "verified" || (f.evidenceId ? holds.has(f.evidenceId) : f.method !== "ai"));
+  const obsRows = allObservations.filter((o) => o.evidenceId != null && holds.has(o.evidenceId));
   const pack = buildEvidencePack(factRows, obsRows, opp);
   const others = await batchPeers(campaign.id, businessId, step);
   // The company's own name: a map listing may carry a branch or be a search phrase (see company-name.ts).
-  const pageRows = await db.select({ text: pages.text, title: pages.title }).from(pages).where(eq(pages.businessId, businessId)).all();
+  const pageRows = await db.select({ text: pages.text, title: pages.title }).from(pages).where(eq(pages.businessId, businessId));
   const companyName = companyNameFor(biz.name, biz.website, pageRows.map((p) => p.text ?? ""), pageRows.map((p) => p.title ?? ""));
   progress({ message: `Writing the ${stepNoun(step)}` });
   let out: Awaited<ReturnType<typeof writeOutreachEmail>>;
@@ -563,7 +611,7 @@ export async function handleGenerateOutreach(job: JobRow, progress: ProgressFn, 
     out = await writeOutreachEmail({
       business: { id: biz.id, name: companyName, city: biz.city, region: biz.region, category: biz.category },
       greeting: greetingFor(companyName),
-      sender: { name: settings.senderName, company: settings.senderCompany, offer: seller.offer, result: seller.result, proof: seller.proof, firstStep: seller.firstStep, bookingLink: settings.bookingLink, voiceSamples: settings.voiceSamples },
+      sender: { name: settings.senderName, company: settings.senderCompany, offer: seller.offer, result: seller.result, proof: seller.proof, firstStep: seller.firstStep, kind: seller.kind, bookingLink: settings.bookingLink, voiceSamples: settings.voiceSamples },
       // The plain-words pitch is only trusted from the model: the fixed rule patterns phrase theirs around what was not found.
       opportunity: { title: opp.title, problemHypothesis: opp.problemHypothesis, proposedSolution: opp.proposedSolution, whyRelevant: opp.whyRelevant, pitch: opp.source === "ai" ? opp.salesAngle : null, expectedValue: opp.expectedValue, scope: opp.scope, components: (opp.components ?? []).map((c) => ({ name: c.name, description: c.description })), validationQuestions: opp.validationQuestions },
       also: alternative ? { inPlainWords: `${alternative.title}. ${alternative.salesAngle ?? ""}`.trim(), scope: alternative.scope } : null,
@@ -573,6 +621,7 @@ export async function handleGenerateOutreach(job: JobRow, progress: ProgressFn, 
       followUpEmail: step === STEP.lastNote && followUp ? { body: followUp.body } : null,
       theirReply: notNow ? { receivedAt: notNow.receivedAt, summary: notNow.classificationSummary ?? "They said not now." } : null,
       others,
+      focus: biz.researchFocus,
       feedback,
     });
   } catch (err) {
@@ -586,10 +635,10 @@ export async function handleGenerateOutreach(job: JobRow, progress: ProgressFn, 
   const validation = { ...out.validation, issues, passed: !hasBlock(issues) };
   const status = validation.passed ? "ready" : "needs_review";
   const id = newId();
-  await db.batch([
+  await batch((db) => [
     // The new email replaces earlier unsent ones for the same step; they stay in the history as archived.
     db.update(outreachDrafts).set({ status: "archived", updatedAt: nowIso() }).where(and(eq(outreachDrafts.businessId, businessId), eq(outreachDrafts.step, step), inArray(outreachDrafts.status, ["needs_review", "ready", "approved", "excluded", "failed"]))),
-    db.insert(outreachDrafts).values({ id, businessId, opportunityId: opp.id, campaignId: campaign.id, step, style: "personal", channel: "email", toEmail: biz.email ?? null, subject: out.email.subject, body: out.email.body, claims: out.email.claims, warnings: issues.map((i) => i.message), validation, status, model: out.model, costUsd: out.costUsd, promptVersion: OUTREACH_PROMPT_VERSION, inReplyTo: step > 0 ? (first?.messageId ?? null) : null }),
+    db.insert(outreachDrafts).values({ id, businessId, offerVersionId, opportunityId: opp.id, campaignId: campaign.id, step, style: "personal", channel: "email", toEmail: biz.email ?? null, subject: out.email.subject, body: out.email.body, claims: out.email.claims, warnings: issues.map((i) => i.message), validation, status, model: out.model, costUsd: out.costUsd, promptVersion: OUTREACH_PROMPT_VERSION, inReplyTo: step > 0 ? (first?.messageId ?? null) : null }),
     // The check-back is written: the date that asked for it is done with.
     ...(step === STEP.checkBack ? [db.update(prospects).set({ recontactAt: null, updatedAt: nowIso() }).where(eq(prospects.businessId, businessId))] : []),
   ]);
@@ -602,5 +651,5 @@ export async function handleGenerateOutreach(job: JobRow, progress: ProgressFn, 
 export async function latestInvestigation(businessId: string) {
   if (!(await businessInWorkspace(businessId))) return null; // another workspace's research is "not there"
   const db = await getDb();
-  return (await db.select().from(investigations).where(eq(investigations.businessId, businessId)).orderBy(desc(investigations.startedAt)).limit(1).get()) ?? null;
+  return (await db.select().from(investigations).where(eq(investigations.businessId, businessId)).orderBy(desc(investigations.startedAt)).limit(1).then(firstRow)) ?? null;
 }

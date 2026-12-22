@@ -36,7 +36,6 @@ const PROVIDERS: Provider[] = [
 ];
 
 function MicrosoftLogo() {
-  // eslint-disable-next-line @next/next/no-img-element
   return <img src="/mail/microsoft.svg" alt="" width={18} height={18} />;
 }
 
@@ -86,7 +85,6 @@ export function MailboxForm({ microsoftReady = false, allowFake = false, from }:
               >
                 <span className="w-10 h-10 rounded-lg bg-white border border-black/5 grid place-items-center shrink-0" aria-hidden="true">
                   {p.logo ? (
-                    // eslint-disable-next-line @next/next/no-img-element
                     <img src={p.logo} alt="" className="max-w-7 max-h-6 w-auto h-auto" />
                   ) : (
                     <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#64748b" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">

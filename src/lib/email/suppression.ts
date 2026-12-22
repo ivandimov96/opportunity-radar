@@ -4,7 +4,7 @@
  * written, when a campaign is prepared and again immediately before each send.
  */
 import { desc, eq, inArray } from "drizzle-orm";
-import { getDb } from "@/db/client";
+import { getDb, firstRow } from "@/db/client";
 import { suppressions } from "@/db/schema";
 import { newId } from "@/lib/ids";
 import { emailDomain, emailSyntaxOk, isFreemail, normalizeAddress } from "./address";
@@ -16,7 +16,7 @@ export async function suppressionFor(email: string | null | undefined) {
   const e = normalizeAddress(email);
   if (!e || !e.includes("@")) return null;
   const db = await getDb();
-  return (await db.select().from(suppressions).where(inArray(suppressions.value, [e, emailDomain(e)])).get()) ?? null;
+  return (await db.select().from(suppressions).where(inArray(suppressions.value, [e, emailDomain(e)])).then(firstRow)) ?? null;
 }
 
 export async function isSuppressed(email: string | null | undefined): Promise<boolean> {
@@ -33,16 +33,16 @@ export async function addSuppression(value: string, reason: SuppressionReason, n
   if (isEmail ? !emailSyntaxOk(v) : !/^([a-z0-9-]+\.)+[a-z]{2,24}$/.test(v)) return { added: false, error: "Enter an email address or a domain" };
   if (!isEmail && isFreemail(`x@${v}`)) return { added: false, error: `${v} is a public mailbox provider; suppress the individual address instead` };
   const db = await getDb();
-  const res = await db.insert(suppressions).values({ id: newId(), value: v, kind: isEmail ? "email" : "domain", reason, note: note?.trim() || null }).onConflictDoNothing().run();
-  return { added: res.rowsAffected > 0 };
+  const res = await db.insert(suppressions).values({ id: newId(), value: v, kind: isEmail ? "email" : "domain", reason, note: note?.trim() || null }).onConflictDoNothing();
+  return { added: (res.rowCount ?? 0) > 0 };
 }
 
 export async function removeSuppression(id: string) {
   const db = await getDb();
-  await db.delete(suppressions).where(eq(suppressions.id, id)).run();
+  await db.delete(suppressions).where(eq(suppressions.id, id));
 }
 
 export async function listSuppressions(limit = 200) {
   const db = await getDb();
-  return db.select().from(suppressions).orderBy(desc(suppressions.createdAt)).limit(limit).all();
+  return db.select().from(suppressions).orderBy(desc(suppressions.createdAt)).limit(limit);
 }

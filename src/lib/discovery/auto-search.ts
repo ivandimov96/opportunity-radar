@@ -8,7 +8,7 @@
  */
 import { room } from "@/lib/usage";
 import { and, eq, gte, sql } from "drizzle-orm";
-import { getDb } from "@/db/client";
+import { getDb, firstRow } from "@/db/client";
 import { searches, type SearchFilters } from "@/db/schema";
 import { findPlace, loadPlaces, type Place } from "@/lib/geo/world";
 import { haversineKm } from "./cells";
@@ -17,6 +17,7 @@ import { enqueueJob } from "@/lib/jobs/queue";
 import { DEFAULT_FILTERS } from "@/lib/search-input";
 import { getSettings, type SearchTarget } from "@/lib/settings";
 import { workspaceId } from "@/lib/workspace";
+import { snapshotOffer } from "@/lib/offer-versions";
 
 /** Smaller towns have too few businesses of one kind to be worth a search of their own. */
 export const AUTO_SEARCH_MIN_POPULATION = 80_000;
@@ -72,7 +73,7 @@ export function pickNextSearch(targets: SearchTarget[], done: DoneSearch[], plac
 export async function autoSearchesToday(now = new Date()): Promise<number> {
   const db = await getDb();
   const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
-  const row = await db.select({ n: sql<number>`count(*)` }).from(searches).where(and(eq(searches.workspaceId, await workspaceId()), gte(searches.createdAt, midnight), sql`json_extract(${searches.filters}, '$.auto') = 1`)).get();
+  const row = await db.select({ n: sql<number>`count(*)` }).from(searches).where(and(eq(searches.workspaceId, await workspaceId()), gte(searches.createdAt, midnight), sql`(${searches.filters} ->> 'auto') = 'true'`)).then(firstRow);
   return Number(row?.n ?? 0);
 }
 
@@ -80,7 +81,7 @@ export async function autoSearchesToday(now = new Date()): Promise<number> {
 export async function startAutoSearch(targets: SearchTarget[]): Promise<{ id: string; name: string } | null> {
   const db = await getDb();
   const ws = await workspaceId();
-  const rows = await db.select({ country: searches.country, city: searches.city, filters: searches.filters }).from(searches).where(eq(searches.workspaceId, ws)).all();
+  const rows = await db.select({ country: searches.country, city: searches.city, filters: searches.filters }).from(searches).where(eq(searches.workspaceId, ws));
   const next = pickNextSearch(targets, rows.map((r) => ({ what: r.filters?.customCategory ?? null, country: r.country, city: r.city })));
   if (!next) return null;
   // The plan's monthly searches: the app does not start one on its own when none are left.
@@ -91,9 +92,12 @@ export async function startAutoSearch(targets: SearchTarget[]): Promise<{ id: st
   const name = `${target.what} · ${[place.name, region].filter(Boolean).join(", ")}`;
   // Not researched by the search itself: the scheduler's research step takes the best leads within the daily allowance.
   // What the profile says a business must have applies to a search the app starts, as it does to one started by hand.
-  const needsPhone = (await getSettings()).targetNeedsPhone;
+  const settings = await getSettings();
+  const needsPhone = settings.targetNeedsPhone;
+  // The offer as it stands now, pinned for everything this search finds.
+  const offerVersionId = await snapshotOffer(settings, null);
   const filters: SearchFilters = { ...DEFAULT_FILTERS, requirePhone: needsPhone || DEFAULT_FILTERS.requirePhone, skipKnown: true, centerLat: place.lat, centerLon: place.lon, customCategory: target.what, autoSave: true, auto: true };
-  await db.insert(searches).values({ id, workspaceId: ws, name, industry: "generic", country: place.country, region, city: place.name, maxResults: AUTO_SEARCH_RESULTS, requireWebsite: true, autoInvestigate: false, filters, providers: ["google_maps"], status: "queued" }).run();
+  await db.insert(searches).values({ id, workspaceId: ws, offerVersionId, name, industry: "generic", country: place.country, region, city: place.name, maxResults: AUTO_SEARCH_RESULTS, requireWebsite: true, autoInvestigate: false, filters, providers: ["google_maps"], status: "queued" });
   await enqueueJob("discover_search", { searchId: id }, { idempotencyKey: `discover:${id}` });
   return { id, name };
 }

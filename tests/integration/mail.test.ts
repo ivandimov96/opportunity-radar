@@ -3,6 +3,7 @@
  * the in-memory mailbox. No real mailbox is ever contacted and the model is
  * mocked at the client boundary.
  */
+import { firstRow } from "@/db/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 
@@ -76,17 +77,17 @@ describe("sending and reply tracking", () => {
   const env = { MAIL_PROVIDER: "fake", MAIL_USER: "ivan@dimov.example" };
   const seed = async (name: string, email: string | null, status = "approved", extra: Partial<typeof outreachDrafts.$inferInsert> = {}) => {
     const id = newId();
-    await db.insert(businesses).values({ id, name, nameNormalized: name.toLowerCase(), industry: "home_services", firstProvider: "csv", country: "US", status: "profiled", verdict: "qualified", email, emailStatus: email ? "valid" : null, emailSource: email ? "site" : null }).run();
+    await db.insert(businesses).values({ id, name, nameNormalized: name.toLowerCase(), industry: "home_services", firstProvider: "csv", country: "US", status: "profiled", verdict: "qualified", email, emailStatus: email ? "valid" : null, emailSource: email ? "site" : null });
     await ensureProspect(id, "ready_to_contact");
     const draftId = newId();
-    await db.insert(outreachDrafts).values({ id: draftId, businessId: id, campaignId, step: 0, style: "personal", toEmail: email, subject: `Idea for ${name}`, body: BODY, claims: [], warnings: [], status, validation: { passed: true, issues: [], checkedAt: new Date().toISOString() }, ...extra }).run();
+    await db.insert(outreachDrafts).values({ id: draftId, businessId: id, campaignId, step: 0, style: "personal", toEmail: email, subject: `Idea for ${name}`, body: BODY, claims: [], warnings: [], status, validation: { passed: true, issues: [], checkedAt: new Date().toISOString() }, ...extra });
     return { id, draftId };
   };
-  const draft = async (id: string) => (await db.select().from(outreachDrafts).where(eq(outreachDrafts.id, id)).get())!;
-  const stage = async (businessId: string) => (await db.select().from(prospects).where(eq(prospects.businessId, businessId)).get())!.stage;
+  const draft = async (id: string) => (await db.select().from(outreachDrafts).where(eq(outreachDrafts.id, id)).then(firstRow))!;
+  const stage = async (businessId: string) => (await db.select().from(prospects).where(eq(prospects.businessId, businessId)).then(firstRow))!.stage;
   /** Time passes: every queued send job becomes due. */
-  const due = async () => db.update(jobs).set({ scheduledAt: new Date(Date.now() - 1000).toISOString() }).where(and(eq(jobs.type, "send_email"), eq(jobs.status, "queued"))).run();
-  const events = async (draftId: string) => (await db.select().from(emailEvents).where(eq(emailEvents.draftId, draftId)).all()).map((e) => e.type);
+  const due = async () => db.update(jobs).set({ scheduledAt: new Date(Date.now() - 1000).toISOString() }).where(and(eq(jobs.type, "send_email"), eq(jobs.status, "queued")));
+  const events = async (draftId: string) => (await db.select().from(emailEvents).where(eq(emailEvents.draftId, draftId))).map((e) => e.type);
 
   beforeEach(async () => {
     resetEnv(env);
@@ -113,8 +114,8 @@ describe("sending and reply tracking", () => {
     const res = await sendCampaign(campaignId);
     expect(res).toMatchObject({ ok: true, queued: 2, skipped: 1 });
     expect((await sendCampaign(campaignId)).ok).toBe(false); // a second click finds the batch already sent
-    expect((await db.select().from(jobs).where(eq(jobs.type, "send_email")).all())).toHaveLength(2);
-    expect((await db.select().from(campaigns).where(eq(campaigns.id, campaignId)).get())!.status).toBe("sending");
+    expect((await db.select().from(jobs).where(eq(jobs.type, "send_email")))).toHaveLength(2);
+    expect((await db.select().from(campaigns).where(eq(campaigns.id, campaignId)).then(firstRow))!.status).toBe("sending");
     // What was not sent moved on to a new open batch.
     const open = await openCampaign();
     expect(open.id).not.toBe(campaignId);
@@ -128,7 +129,7 @@ describe("sending and reply tracking", () => {
     expect(sent[0].messageId).toMatch(/^<[0-9a-f-]{36}@dimov\.example>$/);
     expect(sent[0].from).toEqual({ name: "Ivan Dimov", address: "ivan@dimov.example" });
     expect(sent[0].text).toContain(BODY);
-    expect(sent[0].text).toMatch(/Ivan Dimov\nDimov Software\n1 Main St, Austin, TX 78701$/); // the signature ends the email: nothing is added after it
+    expect(sent[0].text).toMatch(/Ivan Dimov\nDimov Software$/); // the signature ends the email: nothing is added after it, not the postal address either
     expect(sent[0].headers?.["List-Unsubscribe"]).toBe("<mailto:ivan@dimov.example?subject=unsubscribe>");
     const da = await draft(a.draftId);
     expect(da).toMatchObject({ status: "sent", attempts: 1, lastError: null });
@@ -136,9 +137,9 @@ describe("sending and reply tracking", () => {
     expect(await events(a.draftId)).toEqual(["queued", "attempt", "sent"]);
     expect(await stage(a.id)).toBe("contacted");
     expect(await stage(b.id)).toBe("contacted");
-    expect((await db.select().from(campaigns).where(eq(campaigns.id, campaignId)).get())!.status).toBe("sent");
+    expect((await db.select().from(campaigns).where(eq(campaigns.id, campaignId)).then(firstRow))!.status).toBe("sent");
     // Running the job again for an email that is out does nothing.
-    await db.update(jobs).set({ status: "queued", attempts: 0 }).where(eq(jobs.type, "send_email")).run();
+    await db.update(jobs).set({ status: "queued", attempts: 0 }).where(eq(jobs.type, "send_email"));
     await drainQueue(["send_email"]);
     expect(fakeMail().sent).toHaveLength(2);
   });
@@ -146,7 +147,7 @@ describe("sending and reply tracking", () => {
   it("refuses to send without a mailbox, sender details or approved emails, and respects the daily cap", async () => {
     await seed("Alpha Air", "office@alpha.example", "ready");
     expect((await sendPreflight(campaignId))!.problem).toBe("No email is approved yet.");
-    await db.update(outreachDrafts).set({ status: "approved" }).run();
+    await db.update(outreachDrafts).set({ status: "approved" });
     await saveSettings({ postalAddress: "" });
     expect((await sendPreflight(campaignId))!.problem).toMatch(/add a postal address/);
     await saveSettings({ postalAddress: "1 Main St" });
@@ -167,8 +168,8 @@ describe("sending and reply tracking", () => {
     // Stopping returns what has not gone out to "approved" and cancels its jobs.
     await sendCampaign(campaignId);
     expect(await cancelQueued(campaignId)).toBe(3);
-    expect((await db.select().from(outreachDrafts).all()).every((d) => d.status === "approved")).toBe(true);
-    expect((await db.select().from(jobs).where(eq(jobs.type, "send_email")).all()).every((j) => j.status === "cancelled")).toBe(true);
+    expect((await db.select().from(outreachDrafts)).every((d) => d.status === "approved")).toBe(true);
+    expect((await db.select().from(jobs).where(eq(jobs.type, "send_email"))).every((j) => j.status === "cancelled")).toBe(true);
     expect(await drainQueue(["send_email"])).toBe(0);
     expect(fakeMail().sent).toHaveLength(0);
   });
@@ -197,7 +198,7 @@ describe("sending and reply tracking", () => {
     await drainQueue(["send_email"]);
     expect((await draft(b.draftId)).status).toBe("bounced");
     expect(await isSuppressed("gone@bravo.example")).toBe(true);
-    expect((await db.select().from(businesses).where(eq(businesses.id, b.id)).get())!.emailStatus).toBe("invalid");
+    expect((await db.select().from(businesses).where(eq(businesses.id, b.id)).then(firstRow))!.emailStatus).toBe("invalid");
 
     // 3. The connection breaks after the mailbox accepted the message: found in Sent, so it counts as sent. Once.
     campaignId = (await openCampaign()).id;
@@ -214,13 +215,13 @@ describe("sending and reply tracking", () => {
     campaignId = (await openCampaign()).id;
     const d = await seed("Delta Air", "d@delta.example");
     await sendCampaign(campaignId);
-    await db.update(outreachDrafts).set({ status: "sending", attempts: 1 }).where(eq(outreachDrafts.id, d.draftId)).run();
+    await db.update(outreachDrafts).set({ status: "sending", attempts: 1 }).where(eq(outreachDrafts.id, d.draftId));
     await due();
     await drainQueue(["send_email"]);
     expect(await draft(d.draftId)).toMatchObject({ status: "failed" });
     expect((await draft(d.draftId)).lastError).toMatch(/not found in your Sent folder/);
     expect(fakeMail().sent.filter((m) => m.to === "d@delta.example")).toHaveLength(0);
-    expect(await retryFailed(d.draftId)).toBe(true);
+    expect(await retryFailed(d.draftId)).toBe("queued");
     await drainQueue(["send_email"]);
     expect((await draft(d.draftId)).status).toBe("sent");
     expect(fakeMail().sent.filter((m) => m.to === "d@delta.example")).toHaveLength(1);
@@ -232,7 +233,7 @@ describe("sending and reply tracking", () => {
     fakeMail().failures.push(new MailSendError("The mailbox refused the login: 535 bad credentials", "auth", 535));
     await due();
     await drainQueue(["send_email"]);
-    expect((await draft(e.draftId)).lastError).toMatch(/refused the login.*Check MAIL_USER and MAIL_PASSWORD/);
+    expect((await draft(e.draftId)).lastError).toMatch(/refused the login.*Connect the mailbox again under Settings/);
 
     // 6. An opt-out that arrives after approval stops the email at the last moment.
     campaignId = (await openCampaign()).id;
@@ -266,7 +267,7 @@ describe("sending and reply tracking", () => {
 
     const r = await syncMailbox();
     expect(r).toEqual({ fetched: 6, replies: 3, autoReplies: 1, bounces: 1, ignored: 1 });
-    const inbound = await db.select().from(inboundEmails).all();
+    const inbound = await db.select().from(inboundEmails);
     expect(inbound).toHaveLength(5); // the unrelated message was never stored
     const of = (bid: string) => inbound.find((x) => x.businessId === bid)!;
     expect(of(a.id)).toMatchObject({ kind: "reply", matchedBy: "thread", fromEmail: "maria@alpha.example", draftId: a.draftId });
@@ -278,33 +279,33 @@ describe("sending and reply tracking", () => {
     expect(await isSuppressed("d@delta.example")).toBe(true);
     // A second sync finds nothing new and stores nothing twice.
     expect((await syncMailbox()).fetched).toBe(0);
-    expect(await db.select().from(inboundEmails).all()).toHaveLength(5);
+    expect(await db.select().from(inboundEmails)).toHaveLength(5);
 
     // Classification: the opt-out is recognised without a model and honoured at once; the others go to the model.
     resetEnv({ ...env, ANTHROPIC_API_KEY: "test-key" });
     callStructured.mockImplementation(async (call: { user: string }) => ({ data: /Thursday/.test(call.user) ? { category: "wants_meeting", confidence: 0.93, summary: "They would like to talk on Thursday.", suggested_reply: "Thursday works. Would [time] suit you?" } : { category: "not_now", confidence: 0.8, summary: "Not now, maybe next year.", suggested_reply: "" }, model: "reply-model", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, costUsd: 0.001 } }));
     expect(await drainQueue(["process_reply"])).toBe(3);
     expect(callStructured).toHaveBeenCalledTimes(2);
-    const after = Object.fromEntries((await db.select().from(inboundEmails).all()).map((x) => [x.businessId, x]));
+    const after = Object.fromEntries((await db.select().from(inboundEmails)).map((x) => [x.businessId, x]));
     expect(after[a.id]).toMatchObject({ classification: "wants_meeting", classifiedBy: "reply-model", suggestedReply: "Thursday works. Would [time] suit you?" });
     expect(after[a.id].bodyText).toContain("On Wed Ivan wrote:"); // the original message is kept whole
     expect((callStructured.mock.calls.find((x) => /Thursday/.test((x[0] as { user: string }).user))![0] as { user: string }).user).not.toContain("> Hi team"); // the model reads the reply without the quoted original
     expect(after[b.id]).toMatchObject({ classification: "unsubscribe", classifiedBy: "rules" });
     expect(await isSuppressed("hello@bravo.example")).toBe(true);
-    expect((await db.select().from(prospects).where(eq(prospects.businessId, a.id)).get())!.nextAction).toBe("Schedule the meeting they asked for: an answer is written under Outreach");
+    expect((await db.select().from(prospects).where(eq(prospects.businessId, a.id)).then(firstRow))!.nextAction).toBe("Schedule the meeting they asked for: an answer is written under Outreach");
     // The answer is an email of its own, in the thread, to the person who wrote; a gap left for a time holds it back.
-    const answer = (await db.select().from(outreachDrafts).where(and(eq(outreachDrafts.businessId, a.id), eq(outreachDrafts.step, 9))).get())!;
+    const answer = (await db.select().from(outreachDrafts).where(and(eq(outreachDrafts.businessId, a.id), eq(outreachDrafts.step, 9))).then(firstRow))!;
     expect(answer).toMatchObject({ status: "needs_review", toEmail: "maria@alpha.example", inReplyTo: after[a.id].messageId, inboundId: after[a.id].id, body: "Thursday works. Would [time] suit you?", subject: "Idea for Alpha Air" });
     expect(answer.validation!.issues.map((i) => i.code)).toEqual(["placeholder"]);
     // An automatic reply postpones the next email by a week; "not now" plans one check-back.
-    expect((await db.select().from(prospects).where(eq(prospects.businessId, c.id)).get())!.holdUntil).toBeTruthy();
-    expect((await db.select().from(prospects).where(eq(prospects.businessId, e.id)).get())!.recontactAt).toBeTruthy();
+    expect((await db.select().from(prospects).where(eq(prospects.businessId, c.id)).then(firstRow))!.holdUntil).toBeTruthy();
+    expect((await db.select().from(prospects).where(eq(prospects.businessId, e.id)).then(firstRow))!.recontactAt).toBeTruthy();
     // The operator can correct a classification; an opt-out set by hand is honoured the same way.
     await applyReplyClassification(after[e.id].id, "unsubscribe", "operator");
-    expect((await db.select().from(inboundEmails).where(eq(inboundEmails.id, after[e.id].id)).get())!).toMatchObject({ classification: "unsubscribe", classifiedBy: "operator" });
+    expect((await db.select().from(inboundEmails).where(eq(inboundEmails.id, after[e.id].id)).then(firstRow))!).toMatchObject({ classification: "unsubscribe", classifiedBy: "operator" });
     expect(await isSuppressed("e@echo.example")).toBe(true);
-    expect((await db.select().from(prospects).where(eq(prospects.businessId, e.id)).get())!.recontactAt).toBeNull(); // an opt-out cancels the check-back
-    expect((await db.select().from(suppressions).all()).map((s) => s.reason).sort()).toEqual(["bounced", "unsubscribed", "unsubscribed"]);
+    expect((await db.select().from(prospects).where(eq(prospects.businessId, e.id)).then(firstRow))!.recontactAt).toBeNull(); // an opt-out cancels the check-back
+    expect((await db.select().from(suppressions)).map((s) => s.reason).sort()).toEqual(["bounced", "unsubscribed", "unsubscribed"]);
   });
 
   it("drafts one follow-up for an unanswered email after the working days set, and sends it in the same thread", async () => {
@@ -313,10 +314,10 @@ describe("sending and reply tracking", () => {
     const b = await seed("Bravo Air", "hello@bravo.example");
     const seedResearch = async (businessId: string) => {
       const inv = newId();
-      await db.insert(investigations).values({ id: inv, businessId, status: "done" }).run();
-      await db.insert(facts).values({ id: newId(), businessId, key: "maintenance_plans", status: "verified", value: "Comfort Club", evidenceQuote: "Join our Comfort Club", sourceUrl: "https://x.example/", method: "ai" }).run();
-      await db.insert(observations).values({ id: newId(), businessId, ref: "o1", kind: "process", statement: "Replacements start with a free in-home estimate.", evidenceQuote: "free in-home estimate", sourceUrl: "https://x.example/" }).run();
-      await db.insert(opportunities).values({ id: newId(), investigationId: inv, businessId, category: "online_booking", title: "Estimate visit scheduling", problemHypothesis: "h", proposedSolution: "s", supportingFactKeys: ["o1"], assumptions: [], validationQuestions: [], implementationEffort: "small", reusability: "high", risks: [], attractivenessScore: 80, confidenceScore: 75, scoreBreakdown: { attractiveness: [], confidence: [], notes: [] }, rank: 1, source: "ai", role: "primary" }).run();
+      await db.insert(investigations).values({ id: inv, businessId, status: "done" });
+      await db.insert(facts).values({ id: newId(), businessId, key: "maintenance_plans", status: "verified", value: "Comfort Club", evidenceQuote: "Join our Comfort Club", sourceUrl: "https://x.example/", method: "ai" });
+      await db.insert(observations).values({ id: newId(), businessId, ref: "o1", kind: "process", statement: "Replacements start with a free in-home estimate.", evidenceQuote: "free in-home estimate", sourceUrl: "https://x.example/" });
+      await db.insert(opportunities).values({ id: newId(), investigationId: inv, businessId, category: "online_booking", title: "Estimate visit scheduling", problemHypothesis: "h", proposedSolution: "s", supportingFactKeys: ["o1"], assumptions: [], validationQuestions: [], implementationEffort: "small", reusability: "high", risks: [], attractivenessScore: 80, confidenceScore: 75, scoreBreakdown: { attractiveness: [], confidence: [], notes: [] }, rank: 1, source: "ai", role: "primary" });
     };
     await seedResearch(a.id);
     await seedResearch(b.id);
@@ -325,7 +326,7 @@ describe("sending and reply tracking", () => {
     await drainQueue(["send_email"]);
     expect((await runScheduler()).followUps).toBe(0); // too early
     const longAgo = new Date(Date.now() - 9 * 86_400_000).toISOString(); // nine days back always spans at least five working days
-    await db.update(outreachDrafts).set({ sentAt: longAgo }).run();
+    await db.update(outreachDrafts).set({ sentAt: longAgo });
     // Bravo answered in the meantime: no follow-up for them.
     deliverToFakeInbox({ from: { address: "hello@bravo.example" }, inReplyTo: (await draft(b.draftId)).messageId!, text: "Thanks, tell me more." });
     await syncMailbox();
@@ -339,25 +340,25 @@ describe("sending and reply tracking", () => {
     );
     expect(await drainQueue(["generate_outreach"])).toBe(1);
     const first = await draft(a.draftId);
-    const follow = (await db.select().from(outreachDrafts).where(and(eq(outreachDrafts.businessId, a.id), eq(outreachDrafts.step, 1))).get())!;
+    const follow = (await db.select().from(outreachDrafts).where(and(eq(outreachDrafts.businessId, a.id), eq(outreachDrafts.step, 1))).then(firstRow))!;
     expect(follow).toMatchObject({ status: "ready", subject: "Idea for Alpha Air", inReplyTo: first.messageId });
     expect(await stage(a.id)).toBe("contacted"); // a follow-up waiting for review does not move the business
     // It is sent only after approval, as a reply in the first email's thread.
-    await db.update(outreachDrafts).set({ status: "approved" }).where(eq(outreachDrafts.id, follow.id)).run();
+    await db.update(outreachDrafts).set({ status: "approved" }).where(eq(outreachDrafts.id, follow.id));
     await sendCampaign(follow.campaignId!);
     await due();
     await drainQueue(["send_email"]);
     const out = fakeMail().sent.at(-1)!;
     expect(out).toMatchObject({ to: "office@alpha.example", subject: "Re: Idea for Alpha Air", inReplyTo: first.messageId, references: [first.messageId] });
     expect(businessDaysBetween(new Date(2026, 10, 13), new Date(2026, 10, 16))).toBe(1); // Friday to Monday is one working day
-    expect((await db.select().from(activities).where(eq(activities.businessId, a.id)).all()).map((x) => x.content).join(" ")).toMatch(/Follow-up sent/);
+    expect((await db.select().from(activities).where(eq(activities.businessId, a.id))).map((x) => x.content).join(" ")).toMatch(/Follow-up sent/);
   });
 
   it("researches the best saved leads on its own while the review queue is short, within the daily allowance", async () => {
     resetEnv({ ...env, FIRECRAWL_API_KEY: "test" });
     const mk = async (name: string, leadScore: number, extra: Partial<typeof businesses.$inferInsert> = {}) => {
       const id = newId();
-      await db.insert(businesses).values({ id, name, nameNormalized: name.toLowerCase(), industry: "home_services", firstProvider: "google_maps", website: `https://${name.toLowerCase().replace(/\W/g, "")}.example`, leadScore, kind: "independent", status: "new", ...extra }).run();
+      await db.insert(businesses).values({ id, name, nameNormalized: name.toLowerCase(), industry: "home_services", firstProvider: "google_maps", website: `https://${name.toLowerCase().replace(/\W/g, "")}.example`, leadScore, kind: "independent", status: "new", ...extra });
       return id;
     };
     const best = await mk("Best Lead", 96);
@@ -369,12 +370,12 @@ describe("sending and reply tracking", () => {
     await saveSettings({ researchPerDay: 2 });
     const tick = await runScheduler();
     expect(tick.research).toBe(2);
-    const queued = await db.select().from(jobs).where(eq(jobs.type, "investigate_business")).all();
+    const queued = await db.select().from(jobs).where(eq(jobs.type, "investigate_business"));
     expect(queued.map((j) => j.payload.businessId)).toContain(best);
-    expect((await db.select().from(businesses).where(eq(businesses.status, "queued")).all()).map((b) => b.name).sort()).toEqual(["Best Lead", "Second Lead"]);
+    expect((await db.select().from(businesses).where(eq(businesses.status, "queued"))).map((b) => b.name).sort()).toEqual(["Best Lead", "Second Lead"]);
     expect((await runScheduler()).research).toBe(0); // the allowance for today is taken by what is already queued
     // Switched off, or with enough emails already waiting, nothing is researched.
-    await db.delete(jobs).run();
+    await db.delete(jobs);
     await saveSettings({ autoResearch: "off", researchPerDay: 10 });
     expect((await runScheduler()).research).toBe(0);
     await saveSettings({ autoResearch: "on", readyBuffer: 1 });

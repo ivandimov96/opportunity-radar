@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { UrlBlockedError, isPrivateIp, resolvePublicAddress, validateUrlShape } from "@/lib/research/url-guard";
+import { UrlBlockedError, assertPublicMailServer, guardedGet, guardedLookup, isPrivateIp, resolvePublicAddress, validateUrlShape } from "@/lib/research/url-guard";
 
 describe("isPrivateIp", () => {
   it("blocks private, loopback, link-local and metadata ranges", () => {
@@ -35,5 +35,26 @@ describe("resolvePublicAddress", () => {
   it("returns a pinned public address", async () => {
     const lookup = (async () => [{ address: "93.184.216.34", family: 4 }]) as never;
     await expect(resolvePublicAddress("ok.example", lookup)).resolves.toEqual({ address: "93.184.216.34", family: 4 });
+  });
+
+  it("refuses a private address at the moment of connecting, whatever the name answered earlier", async () => {
+    // "localhost" is a name that resolves here to a loopback address: the lookup the connection itself uses says no.
+    const answer = await new Promise<NodeJS.ErrnoException | null>((resolve) => guardedLookup("localhost", {}, (err) => resolve(err)));
+    expect(answer?.code).toBe("EBLOCKED");
+    expect(answer?.message).toMatch(/blocked address/);
+    // And a request by this process never starts for a local name, a private address, another scheme or a stray port.
+    for (const url of ["http://localhost/robots.txt", "http://127.0.0.1/robots.txt", "http://169.254.169.254/latest/meta-data", "http://[::1]/", "file:///etc/passwd", "https://example.com:8443/robots.txt", "https://user:pw@example.com/"])
+      await expect(guardedGet(url)).rejects.toBeInstanceOf(UrlBlockedError);
+  });
+
+  it("accepts a mail server typed in by hand only when it is public and on a mail port", async () => {
+    const publicDns = async () => [{ address: "93.184.216.34", family: 4 }];
+    const privateDns = async () => [{ address: "10.0.0.5", family: 4 }];
+    await expect(assertPublicMailServer("mail.fernhill.example", 587, "smtp", publicDns as never)).resolves.toBeUndefined();
+    await expect(assertPublicMailServer("mail.fernhill.example", 993, "imap", publicDns as never)).resolves.toBeUndefined();
+    await expect(assertPublicMailServer("mail.fernhill.example", 587, "smtp", privateDns as never)).rejects.toThrow(/blocked address/);
+    await expect(assertPublicMailServer("mail.fernhill.example", 6379, "smtp", publicDns as never)).rejects.toThrow(/not one a mail server is reached on/);
+    await expect(assertPublicMailServer("mail.fernhill.example", 22, "imap", publicDns as never)).rejects.toThrow(/Port 22/);
+    for (const host of ["localhost", "db.internal", "printer.local", "intranet", "127.0.0.1", "192.168.1.10"]) await expect(assertPublicMailServer(host, 587, "smtp", publicDns as never)).rejects.toBeInstanceOf(UrlBlockedError);
   });
 });

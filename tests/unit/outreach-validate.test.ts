@@ -67,7 +67,7 @@ describe("fixed email checks", () => {
     expect(codes(body.replace("already run.", "already run?"))).toEqual(["warn:several_questions"]);
     expect(codes(body.replace("Shall I send over a short mock-up of how that could look?", "Would a 15-minute call next week be useful?"))).toEqual(["warn:call_offer"]);
     expect(codes(body.replace("Shall I send over a short mock-up of how that could look?", "Shall I send a mock-up, or have a quick chat?"))).toEqual(["warn:call_offer"]);
-    expect(codes(body.replace("starts with a free in-home estimate.", "starts with a free in-home estimate, which is a lovely way to begin.").replace(", alongside the tools you already run", ""))).toEqual(["warn:long_opening"]);
+    expect(codes(body.replace("starts with a free in-home estimate.", "starts with a free in-home estimate, which is a lovely way to begin.").replace(", alongside the tools you already run", ""))).toEqual(["warn:long_sentence", "warn:long_opening"]);
     // A follow-up may offer a call and need not end on a question.
     expect(codes("Hi Northside Air team,\n\nOne more thought on the in-home estimates: customers could pick the visit slot themselves. Happy to have a short call about it, and if this isn't a priority, no worries at all.", { step: 1 }, { claims: [] })).toEqual([]);
   });
@@ -82,7 +82,7 @@ describe("fixed email checks", () => {
     expect(codes(`${body}\n\n${body}`)).toContain("block:too_long");
     expect(checkEmailText({ ...email, subject: " " }, ctx).map((i) => i.code)).toContain("subject_missing");
     expect(checkEmailText({ ...email, claims: [{ text: "every system replacement starts with a free in-home estimate", factKeys: ["made_up"] }] }, ctx).map((i) => i.code)).toContain("claim_unsupported");
-    expect(checkEmailText({ ...email, claims: [{ text: "this is not in the email", factKeys: ["o1"] }] }, ctx).map((i) => `${i.severity}:${i.code}`)).toEqual(["warn:claim_text"]);
+    expect(checkEmailText({ ...email, claims: [{ text: "this is not in the email", factKeys: ["o1"] }] }, ctx).map((i) => `${i.severity}:${i.code}`)).toEqual(["block:claim_text"]);
   });
   it("holds back subjects that read like an advert or fake a reply, and remarks on long ones", () => {
     const subj = (subject: string) => checkEmailText({ ...email, subject }, ctx).map((i) => `${i.severity}:${i.code}`);
@@ -123,7 +123,7 @@ describe("fixed email checks", () => {
     expect(similarity(body, body)).toBe(1);
     expect(similarity(body, "Something completely different about plumbing and drains in another city")).toBe(0);
     // A follow-up keeps the first subject and is short.
-    expect(checkEmailText({ ...email, body: "Hi Northside Air team,\n\nOne more thought on the in-home estimates: would it help if customers could pick the visit slot themselves? If this isn't a priority, no worries at all." }, { ...ctx, step: 1, others }).filter((i) => i.severity === "block")).toEqual([]);
+    expect(checkEmailText({ ...email, body: "Hi Northside Air team,\n\nOne more thought on the in-home estimates: would it help if customers could pick the visit slot themselves? If this isn't a priority, no worries at all.", claims: [] }, { ...ctx, step: 1, others }).filter((i) => i.severity === "block")).toEqual([]);
   });
 });
 
@@ -144,13 +144,13 @@ describe("email text helpers", () => {
   });
   it("appends the sender's identity and postal address in code, exactly as the operator sees it", () => {
     const s = { senderName: "Ivan Dimov", senderTitle: "Founder", senderCompany: "Dimov Software", senderWebsite: "dimov.example", postalAddress: "1 Main St, Austin, TX 78701" };
-    expect(signatureBlock(s)).toBe("Ivan Dimov\nFounder, Dimov Software\ndimov.example\n1 Main St, Austin, TX 78701");
+    expect(signatureBlock(s)).toBe("Ivan Dimov\nFounder, Dimov Software\ndimov.example"); // the postal address is on file, not in the email (D75)
     expect(composeEmailBody("Hello,\n\nBody.\n", s).startsWith("Hello,\n\nBody.\n\nIvan Dimov\n")).toBe(true);
     // The operator can write the signature themselves; nothing is added after it unless they set an opt-out sentence.
     const own = { ...s, signature: "Ivan\nDimov Software · Skopje\r\n", optOutLine: "Not for you? Reply \"stop\" and that is the end of it." };
     expect(signatureBlock(own)).toBe('Ivan\nDimov Software · Skopje\n\nNot for you? Reply "stop" and that is the end of it.');
     expect(signatureBlock({ ...own, optOutLine: "   " })).toBe("Ivan\nDimov Software · Skopje");
-    expect(signatureBlock({ senderName: "", senderTitle: "", senderCompany: "", senderWebsite: "", postalAddress: "" })).toBe("");
+    expect(signatureBlock({ senderName: "", senderTitle: "", senderCompany: "", senderWebsite: "" })).toBe("");
     expect(signatureBlock(own, 9)).toBe("Ivan\nDimov Software · Skopje"); // an answer to a reply carries no opt-out sentence
   });
 

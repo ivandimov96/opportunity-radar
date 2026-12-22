@@ -6,12 +6,12 @@
  * queued or spent, and the owner sees every account and can change its plan.
  * No network: nothing here runs a search or research for real.
  */
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { firstRow } from "@/db/client";
+import { beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 
-vi.mock("@/lib/jobs/kick", () => ({ kickWorker: () => {} }));
 
-import { resetEnv, useTempDb } from "../helpers";
+import { resetEnv, useTempDb, ownerDb } from "../helpers";
 import { FIRST_WORKSPACE_ID, aiUsage, businesses, jobs, searches, workspaceUsage, workspaces } from "@/db/schema";
 import { recordUsage as recordSearchCredits } from "@/lib/discovery/usage";
 import { newId, nowIso } from "@/lib/ids";
@@ -25,18 +25,17 @@ const HOME = FIRST_WORKSPACE_ID;
 const AWAY = "ws-meadow";
 
 describe("usage per workspace and plan limits", () => {
-  let db: Awaited<ReturnType<typeof useTempDb>>;
   const business = async (ws: string, name: string) => {
     const id = newId();
-    await db.insert(businesses).values({ id, workspaceId: ws, name, nameNormalized: name.toLowerCase(), industry: "generic", firstProvider: "csv", country: "GB", status: "new", website: `https://${name.toLowerCase().replace(/\W+/g, "-")}.example` }).run();
+    await ownerDb().insert(businesses).values({ id, workspaceId: ws, name, nameNormalized: name.toLowerCase(), industry: "generic", firstProvider: "csv", country: "GB", status: "new", website: `https://${name.toLowerCase().replace(/\W+/g, "-")}.example` });
     return id;
   };
 
   beforeEach(async () => {
     resetEnv({});
-    db = await useTempDb();
-    await db.insert(workspaces).values([{ id: HOME, name: "Harbour", plan: "owner", createdAt: nowIso() }, { id: AWAY, name: "Meadow", plan: "trial", createdAt: nowIso() }]).onConflictDoUpdate({ target: workspaces.id, set: { plan: "owner" } }).run();
-    await db.update(workspaces).set({ plan: "trial" }).where(eq(workspaces.id, AWAY)).run();
+    await useTempDb([AWAY]);
+    await ownerDb().insert(workspaces).values([{ id: HOME, name: "Harbour", plan: "owner", createdAt: nowIso() }, { id: AWAY, name: "Meadow", plan: "trial", createdAt: nowIso() }]).onConflictDoUpdate({ target: workspaces.id, set: { plan: "owner" } });
+    await ownerDb().update(workspaces).set({ plan: "trial" }).where(eq(workspaces.id, AWAY));
   });
 
   it("counts each workspace's use for itself, month by month", async () => {
@@ -47,16 +46,16 @@ describe("usage per workspace and plan limits", () => {
       await recordSearchCredits("serper", 6);
     });
     await runInWorkspace(HOME, () => count("research"));
-    await db.insert(aiUsage).values([{ id: newId(), workspaceId: AWAY, stage: "investigate", model: "m", inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0.4 }, { id: newId(), workspaceId: HOME, stage: "investigate", model: "m", inputTokens: 1, outputTokens: 1, estimatedCostUsd: 1.5 }]).run();
+    await ownerDb().insert(aiUsage).values([{ id: newId(), workspaceId: AWAY, stage: "investigate", model: "m", inputTokens: 1, outputTokens: 1, estimatedCostUsd: 0.4 }, { id: newId(), workspaceId: HOME, stage: "investigate", model: "m", inputTokens: 1, outputTokens: 1, estimatedCostUsd: 1.5 }]);
 
     const away = await usageOf(AWAY);
     expect(away).toMatchObject({ research: { used: 3, limit: 10 }, searches: { used: 0, limit: 3 }, emails: 1, cost: { aiUsd: 0.4, searchCredits: 6 } });
     expect(away.plan.key).toBe("trial");
     expect(await usageOf(HOME)).toMatchObject({ research: { used: 1, limit: null }, searches: { limit: null }, emails: 0, cost: { aiUsd: 1.5, searchCredits: 0 } });
     // Last month's use does not count against this month.
-    await db.insert(workspaceUsage).values({ workspaceId: AWAY, period: "2020-01", metric: "research", used: 99 }).run();
+    await ownerDb().insert(workspaceUsage).values({ workspaceId: AWAY, period: "2020-01", metric: "research", used: 99 });
     expect((await usageOf(AWAY)).research.used).toBe(3);
-    expect((await db.select().from(workspaceUsage).where(eq(workspaceUsage.period, usagePeriod())).all()).length).toBe(4);
+    expect((await ownerDb().select().from(workspaceUsage).where(eq(workspaceUsage.period, usagePeriod()))).length).toBe(4);
   });
 
   it("refuses, in plain words, what goes over the plan, and never limits the product's own workspace", async () => {
@@ -91,9 +90,9 @@ describe("usage per workspace and plan limits", () => {
       expect(refused).toContain("Your Trial plan includes 10 researched businesses a month");
       await expect(enqueueInvestigation(ids[4])).rejects.toBeInstanceOf(UsageLimitError);
     });
-    expect((await db.select().from(jobs).all()).length).toBe(3);
+    expect((await ownerDb().select().from(jobs)).length).toBe(3);
     // The refused businesses were left exactly as they were.
-    expect((await db.select().from(businesses).where(eq(businesses.id, ids[3])).get())!.status).toBe("new");
+    expect((await ownerDb().select().from(businesses).where(eq(businesses.id, ids[3])).then(firstRow))!.status).toBe("new");
     // The product's own workspace queues as many as it likes.
     const mine = await business(HOME, "Fernhill");
     expect(await runInWorkspace(HOME, () => tryInvestigation(mine))).toBeNull();
@@ -101,13 +100,13 @@ describe("usage per workspace and plan limits", () => {
 
   it("stops a search that was queued before the month filled up, and says why on the search", async () => {
     const id = newId();
-    await db.insert(searches).values({ id, workspaceId: AWAY, name: "Sign makers, Leeds", industry: "generic", country: "GB", city: "Leeds", maxResults: 20, providers: ["google_maps"], status: "queued" }).run();
+    await ownerDb().insert(searches).values({ id, workspaceId: AWAY, name: "Sign makers, Leeds", industry: "generic", country: "GB", city: "Leeds", maxResults: 20, providers: ["google_maps"], status: "queued" });
     await runInWorkspace(AWAY, async () => {
       await enqueueJob("discover_search", { searchId: id });
       await count("searches", 3); // the plan was used up meanwhile
     });
     await drainQueue(["discover_search"]);
-    const s = (await db.select().from(searches).where(eq(searches.id, id)).get())!;
+    const s = (await ownerDb().select().from(searches).where(eq(searches.id, id)).then(firstRow))!;
     expect(s.status).toBe("failed");
     expect(s.error).toContain("Your Trial plan includes 3 searches a month");
     expect((await usageOf(AWAY)).searches.used).toBe(3);

@@ -101,3 +101,88 @@ export async function assertPublicUrl(raw: string, lookup = dns.lookup): Promise
   await resolvePublicAddress(u.hostname, lookup);
   return u;
 }
+
+// ------------------------------------------------------------------ requests made by this process itself
+/**
+ * A lookup for node's own connections that refuses a private, local or metadata address AT THE MOMENT THE
+ * CONNECTION IS MADE. Checking a name first and connecting afterwards leaves a gap: the name can answer with
+ * a public address for the check and an internal one for the connection.
+ */
+export function guardedLookup(hostname: string, options: unknown, callback: (err: NodeJS.ErrnoException | null, address?: string | { address: string; family: number }[], family?: number) => void): void {
+  const opts = (typeof options === "object" && options ? options : {}) as { all?: boolean };
+  dns.lookup(hostname, { all: true }).then(
+    (results) => {
+      const bad = results.find((r) => isPrivateIp(r.address));
+      if (!results.length || bad) return callback(Object.assign(new Error(bad ? `Host ${hostname} resolves to a blocked address (${bad.address})` : `DNS returned no addresses for ${hostname}`), { code: "EBLOCKED" }));
+      if (opts.all) return callback(null, results);
+      const pick = results.find((r) => r.family === 4) ?? results[0];
+      callback(null, pick.address, pick.family);
+    },
+    (err) => callback(err as NodeJS.ErrnoException),
+  );
+}
+
+export interface GuardedResponse {
+  ok: boolean;
+  status: number;
+  finalUrl: string;
+  text: () => Promise<string>;
+}
+
+/**
+ * GET by this process itself, for the few things it fetches directly from a site it does not know (robots.txt).
+ * Every hop is checked: scheme, port, no credentials, no local name, and the address at connection time.
+ * Redirects are followed by hand, a few at most, each one checked like the first and only within the same
+ * site (the same registrable host or its www form). The body is cut at `maxBytes`; nothing returned is executed.
+ */
+export async function guardedGet(raw: string, opts: { headers?: Record<string, string>; timeoutMs?: number; maxBytes?: number; maxRedirects?: number } = {}): Promise<GuardedResponse> {
+  const http = await import("node:http");
+  const https = await import("node:https");
+  const maxBytes = opts.maxBytes ?? 500_000;
+  const sameSite = (a: string, b: string) => a.replace(/^www\./, "") === b.replace(/^www\./, "");
+  let url = validateUrlShape(raw);
+  const first = url.hostname.toLowerCase();
+  for (let hop = 0; ; hop++) {
+    const current = url;
+    const res = await new Promise<{ status: number; location: string | null; body: string }>((resolve, reject) => {
+      const lib = current.protocol === "https:" ? https : http;
+      const req = lib.get(current, { headers: opts.headers, lookup: guardedLookup as never, timeout: opts.timeoutMs ?? 8000 }, (r) => {
+        const chunks: Buffer[] = [];
+        let size = 0;
+        r.on("data", (c: Buffer) => {
+          size += c.length;
+          if (size <= maxBytes) chunks.push(c);
+          else r.destroy();
+        });
+        const done = () => resolve({ status: r.statusCode ?? 0, location: r.headers.location ?? null, body: Buffer.concat(chunks).toString("utf8") });
+        r.on("end", done);
+        r.on("close", done);
+        r.on("error", reject);
+      });
+      req.on("timeout", () => req.destroy(new Error("timed out")));
+      req.on("error", (err) => reject((err as NodeJS.ErrnoException).code === "EBLOCKED" ? new UrlBlockedError(err.message) : err));
+    });
+    if (res.status >= 300 && res.status < 400 && res.location) {
+      if (hop >= (opts.maxRedirects ?? 3)) throw new UrlBlockedError("Too many redirects");
+      const next = validateUrlShape(new URL(res.location, current).toString());
+      if (!sameSite(next.hostname.toLowerCase(), first)) throw new UrlBlockedError(`Redirect to another site refused: ${next.hostname}`);
+      url = next;
+      continue;
+    }
+    return { ok: res.status >= 200 && res.status < 300, status: res.status, finalUrl: current.toString(), text: async () => res.body };
+  }
+}
+
+/** Ports a mail server is reached on. Anything else is not a mail server this product talks to. */
+export const MAIL_PORTS = { smtp: [25, 465, 587, 2525], imap: [143, 993] };
+
+/**
+ * A mail server a customer typed in by hand must be a public one, on a mail port: the product connects to it
+ * from inside its own network, and must not be made to knock on doors there.
+ */
+export async function assertPublicMailServer(host: string, port: number, kind: "smtp" | "imap", lookup = dns.lookup): Promise<void> {
+  const name = host.trim().toLowerCase();
+  if (!MAIL_PORTS[kind].includes(port)) throw new UrlBlockedError(`Port ${port} is not one a mail server is reached on (${MAIL_PORTS[kind].join(", ")}).`);
+  if (!name || name === "localhost" || name.endsWith(".localhost") || name.endsWith(".local") || name.endsWith(".internal") || (!name.includes(".") && !net.isIP(name))) throw new UrlBlockedError(`"${host}" is not a public mail server.`);
+  await resolvePublicAddress(name, lookup);
+}

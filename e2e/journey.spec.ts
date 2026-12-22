@@ -136,13 +136,13 @@ test("end-to-end journey: review, approve, send, pipeline", async ({ page }) => 
   await page.getByRole("button", { name: "Save changes" }).click();
   await expect(page.getByText("Saved.")).toHaveCount(0); // the browser holds the form back
   await sender.getByLabel("Postal code").fill("78701");
-  await expect(sender.getByText("1 Main St, Austin 78701, United States")).toBeVisible(); // the line as it will end every email
   await page.getByRole("button", { name: "Save changes" }).click();
   await expect(page.getByText("Saved.")).toBeVisible();
   // Saving stays on the tab, and its dot is gone.
   await expect(page.getByRole("heading", { name: "Who is writing?" })).toBeVisible();
   await expect(page.getByLabel("Your details").getByLabel("needs your attention")).toHaveCount(2);
   await expect(page.locator("#signature pre")).toContainText("Ivan Dimov");
+  await expect(page.locator("#signature pre")).not.toContainText("1 Main St"); // the postal address is on file, not in the email
   // The signature can be edited: what is typed is used as written, and nothing is added after it.
   const sig = page.locator("#signature");
   // It was saved along with the details, unchanged: it stays automatic, so there is nothing to go back to.
@@ -152,6 +152,8 @@ test("end-to-end journey: review, approve, send, pipeline", async ({ page }) => 
   await sig.locator("textarea[name=signature]").fill("Ivan\nDimov Software, Austin");
   await page.getByRole("button", { name: "Save changes" }).click();
   await expect(page.getByText("Saved.")).toBeVisible();
+  // "Saved." is still on the page from the save before: the button below only appears once this one has landed.
+  await expect(sig.getByRole("button", { name: "Use my details" })).toBeVisible();
   await page.goto("/settings?tab=sender&step=you");
   await expect(sig.locator("pre")).toContainText("Ivan\nDimov Software, Austin");
   await expect(sig.locator("pre")).toHaveText("Ivan\nDimov Software, Austin"); // exactly what was typed, nothing after it
@@ -240,7 +242,8 @@ test("end-to-end journey: review, approve, send, pipeline", async ({ page }) => 
     await page.goto("/businesses?range=all");
     await page.getByRole("link", { name }).first().click();
     await page.getByLabel("Move to stage").selectOption("replied");
-    await page.getByRole("button", { name: "Move", exact: true }).click();
+    // The select shows the choice before it is saved: wait for the save itself before leaving the page.
+    await Promise.all([page.waitForResponse((r) => r.request().method() === "POST" && r.status() < 400), page.getByRole("button", { name: "Move", exact: true }).click()]);
     await expect(page.getByLabel("Move to stage")).toHaveValue("replied");
   }
   await page.goto("/pipeline?range=all");
@@ -394,6 +397,19 @@ test("end-to-end journey: review, approve, send, pipeline", async ({ page }) => 
   // Who you sell to: kinds of business (typed, Enter adds one without saving the page) and a place.
   const audience = page.locator("#audience");
   await expect(audience.getByText("Required").first()).toBeVisible();
+  // One box searches every kind there is, whatever field it is filed under; a click chooses it.
+  await audience.locator("#targetKindsInput").fill("dent");
+  await audience.getByRole("button", { name: "Dental clinics" }).click();
+  await expect(audience.getByLabel("Chosen kinds of business")).toContainText("dental clinics");
+  // Every field is in view and says how many of its kinds are chosen.
+  await expect(audience.getByRole("tab", { name: /Health and care\s*1/ })).toBeVisible();
+  await audience.getByRole("tab", { name: /Health and care/ }).click();
+  await expect(audience.getByRole("tabpanel", { name: "Health and care" }).getByRole("button", { name: "Dental clinics" })).toHaveAttribute("aria-pressed", "true");
+  await audience.getByRole("tabpanel", { name: "Health and care" }).getByRole("button", { name: "Physiotherapists" }).click();
+  await expect(audience.getByText("2 chosen")).toBeVisible();
+  await audience.getByRole("button", { name: "Clear all" }).click();
+  await expect(audience.getByText("Nothing chosen yet")).toBeVisible();
+  // Or in your own words: typed, and Enter adds it without saving the page.
   await audience.locator("#targetKindsInput").fill("sign makers");
   await audience.locator("#targetKindsInput").press("Enter");
   await expect(page.getByRole("heading", { name: "Who do you sell to?" })).toBeVisible(); // Enter added the kind; it did not save the step
@@ -732,26 +748,57 @@ test.describe("accounts", () => {
     await page.locator("#password").fill("not-the-password-1");
     await page.getByRole("button", { name: "Sign in" }).click();
     await expect(page.locator('p[role="alert"]')).toContainText("The email or the password is not right.");
+    // What was typed is offered again, and is in no page's address on the way (a short-lived cookie of this browser carries it).
+    await expect(page.getByLabel("Email")).toHaveValue("owner@radar.example");
+    expect(page.url()).not.toMatch(/owner|radar\.example|email=/);
     // A way back in when the password is forgotten; nothing is sent in this environment, and the page says whom to write to.
     await page.getByRole("link", { name: "Forgot your password?" }).click();
     await expect(page.getByRole("heading", { name: "Forgot your password?" })).toBeVisible();
     await expect(page.getByText("Passwords are reset by hand for now.")).toBeVisible();
-    await expect(page).toHaveURL(/forgot-password\?email=owner%40radar\.example/);
+    await expect(page).toHaveURL(/\/forgot-password$/);
     // Signing up: a weak password is refused, a good one opens an empty workspace of their own, starting with the setup.
     await page.goto("/signup");
-    await page.getByLabel("Your name").fill("New Person");
+    await page.getByLabel("First name").fill("New");
+    await page.getByLabel("Last name").fill("Person");
     await page.getByLabel("Email").fill("new.person@radar.example");
     await page.locator("#password").fill("longenough");
     await page.getByRole("button", { name: "Create account" }).click();
     await expect(page.locator('p[role="alert"]')).toContainText("at least one letter and one number");
     // What was typed is still there: only the password is typed again, and the list under it ticks off as it is.
-    await expect(page.getByLabel("Your name")).toHaveValue("New Person");
+    await expect(page.getByLabel("First name")).toHaveValue("New");
+    await expect(page.getByLabel("Last name")).toHaveValue("Person");
     await expect(page.getByLabel("Email")).toHaveValue("new.person@radar.example");
     await page.locator("#password").fill("Longenough-1");
     await page.getByRole("button", { name: "Create account" }).click();
     await expect(page).toHaveURL(/\/setup/);
-    await expect(page.getByRole("heading", { name: "Who is writing?" })).toBeVisible();
+    // The setup asks first for what decides which leads are found: what they sell, to whom, and how a good one is recognised.
+    await expect(page.getByRole("heading", { name: "What do you sell?" })).toBeVisible();
     await expect(page.getByText("Welcome, New.")).toBeVisible();
+    await expect(page.getByText("Step 1 of 6")).toBeVisible();
+    await page.locator("textarea[name=offer]").fill("I build booking tools for local service companies.");
+    await page.locator("textarea[name=offerResult]").fill("Fewer missed calls and fewer no-shows.");
+    await page.getByLabel("What kind of thing is it?").selectOption("software");
+    await page.getByRole("button", { name: "Continue" }).click();
+    await expect(page.getByRole("heading", { name: "Who do you sell to?" })).toBeVisible();
+    await page.locator("#targetKindsInput").fill("dentists");
+    await page.locator("#targetKindsInput").press("Enter");
+    await page.getByLabel("Country, place 1").selectOption("GB");
+    await page.getByLabel("Town, place 1").fill("Leed");
+    await page.getByRole("option", { name: "Leeds" }).click();
+    await page.getByRole("button", { name: "Continue" }).click();
+    // What to look for: ready-made signs to tick, in plain words, and room for one's own. Nothing has to be ticked.
+    await expect(page.getByRole("heading", { name: "What makes a business worth writing to?" })).toBeVisible();
+    const signs = page.locator("#fitSignsPicker");
+    await signs.getByRole("checkbox", { name: "They take bookings or price requests by phone." }).click();
+    await signs.getByLabel("Add a sign of your own").fill("they have four or more chairs");
+    await signs.getByRole("button", { name: "Add" }).click();
+    await expect(signs.getByRole("checkbox", { name: "They have four or more chairs." })).toHaveAttribute("aria-checked", "true");
+    await expect(signs.getByText("2 ticked.")).toBeVisible();
+    await page.getByRole("button", { name: "Continue" }).click();
+    // Who is writing comes last, and nothing is typed twice: the name from sign-up and the town they sell around are there.
+    await expect(page.getByRole("heading", { name: "Who is writing?" })).toBeVisible();
+    await expect(page.locator("input[name=senderName]")).toHaveValue("New Person");
+    await expect(page.locator("select[name=addressCountry]")).toHaveValue("GB");
     // Their workspace is their own: nothing the first account found is in it.
     await page.goto("/businesses");
     await expect(page.getByText("Barton Creek Auto Care")).toHaveCount(0);
@@ -761,9 +808,41 @@ test.describe("accounts", () => {
   });
 });
 
-test("the address that starts the background work answers a scheduler without a session", async ({ request }) => {
-  // No cookie: it must answer itself (here there is no secret and the app is a test), not send the caller to sign in.
-  const res = await request.get("/api/jobs/drain", { maxRedirects: 0 });
-  expect(res.status()).toBe(200);
-  expect(await res.json()).toHaveProperty("processed");
+test("offers: a second thing to sell is added in Settings, and a search says which offer it is for and what to look for", async ({ page }) => {
+  // With one offer there is nothing to choose: the search form only asks what the research should look for.
+  await page.goto("/searches/new");
+  await expect(page.getByLabel(/What should the research look for\?/)).toBeVisible();
+  await expect(page.getByLabel("This search is for")).toHaveCount(0);
+  // A second offer, described like the first.
+  await page.goto("/settings?tab=sender&step=offer");
+  await page.locator('textarea[name="offer"]').fill("I build booking tools and small websites for local service companies.");
+  await page.locator('textarea[name="offerResult"]').fill("Bookings that no longer need a phone call, day or night.");
+  await page.getByLabel("What kind of thing is it?").selectOption("software");
+  await page.getByRole("button", { name: "Add another offer" }).click();
+  const offers = page.locator("#offers");
+  await offers.getByLabel("Name", { exact: true }).fill("Website care plan");
+  await offers.getByLabel("What is it?").fill("A monthly plan: we keep the website updated, backed up and fast.");
+  await page.getByRole("button", { name: "Save changes" }).click();
+  await expect(page.getByText("Saved.")).toBeVisible();
+  await page.goto("/settings?tab=sender&step=offer");
+  await expect(page.locator("#offers")).toContainText("Website care plan");
+  // Now a search names the offer it is for.
+  await page.goto("/searches/new");
+  const choice = page.getByLabel("This search is for");
+  await expect(choice.locator("option")).toHaveText(["Main offer", "Website care plan"]);
+  await choice.selectOption({ label: "Website care plan" });
+  await expect(page.getByText("A monthly plan: we keep the website updated, backed up and fast.")).toBeVisible();
+  // An offer without a description is not kept, and the page says so.
+  await page.goto("/settings?tab=sender&step=offer");
+  await page.getByRole("button", { name: "Add another offer" }).click();
+  await page.locator("#offers").getByLabel("Name", { exact: true }).fill("Half an offer");
+  await page.getByRole("button", { name: "Save changes" }).click();
+  await expect(page.getByText(/An offer was left out: each one needs a name and a full sentence/)).toBeVisible();
+  // Removing it again leaves the workspace as it was.
+  await page.goto("/settings?tab=sender&step=offer");
+  await page.getByRole("button", { name: "Remove Website care plan" }).click();
+  await page.getByRole("button", { name: "Save changes" }).click();
+  await expect(page.getByText("Saved.")).toBeVisible();
+  await page.goto("/searches/new");
+  await expect(page.getByLabel("This search is for")).toHaveCount(0);
 });

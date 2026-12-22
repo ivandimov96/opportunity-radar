@@ -17,6 +17,8 @@ export interface EvidenceItem {
   /** The exact words from the website (or what was detected), when there are any. */
   quote: string | null;
   sourceUrl: string | null;
+  /** The stored evidence row this rests on (the exact quote and its place on a page version); null for a detected fact without a quote. */
+  evidenceId?: string | null;
 }
 
 export interface EvidencePack {
@@ -37,6 +39,7 @@ export interface FactRow {
   value: string | null;
   evidenceQuote?: string | null;
   sourceUrl?: string | null;
+  evidenceId?: string | null;
 }
 export interface ObservationRow {
   ref: string;
@@ -44,6 +47,7 @@ export interface ObservationRow {
   statement: string;
   evidenceQuote: string;
   sourceUrl: string;
+  evidenceId?: string | null;
 }
 
 export function buildEvidencePack(facts: FactRow[], observations: ObservationRow[], opportunity: { supportingFactKeys: string[] } | null): EvidencePack {
@@ -51,8 +55,8 @@ export function buildEvidencePack(facts: FactRow[], observations: ObservationRow
   const citedFirst = <T extends { ref: string }>(xs: T[]) => [...xs.filter((x) => cited.has(x.ref)), ...xs.filter((x) => !cited.has(x.ref))];
   const factItems: EvidenceItem[] = facts
     .filter((f) => f.status === "verified" && f.value && f.value !== "no" && !EXCLUDED_KEYS.has(f.key))
-    .map((f) => ({ ref: f.key, label: factLabel(f.key), text: f.value === "yes" ? factLabel(f.key) : `${factLabel(f.key)}: ${factValueLabel(f.value)}`, quote: f.evidenceQuote?.trim() || null, sourceUrl: f.sourceUrl ?? null }));
-  const obsItems: EvidenceItem[] = observations.map((o) => ({ ref: o.ref, label: o.kind, text: o.statement, quote: o.evidenceQuote, sourceUrl: o.sourceUrl }));
+    .map((f) => ({ ref: f.key, label: factLabel(f.key), text: f.value === "yes" ? factLabel(f.key) : `${factLabel(f.key)}: ${factValueLabel(f.value)}`, evidenceId: f.evidenceId ?? null, quote: f.evidenceQuote?.trim() || null, sourceUrl: f.sourceUrl ?? null }));
+  const obsItems: EvidenceItem[] = observations.map((o) => ({ ref: o.ref, label: o.kind, text: o.statement, quote: o.evidenceQuote, sourceUrl: o.sourceUrl, evidenceId: o.evidenceId ?? null }));
   const verified = citedFirst([...obsItems, ...factItems]).slice(0, MAX_VERIFIED);
   const notSeen = facts
     .filter((f) => f.status === "not_found" && cited.has(f.key) && !EXCLUDED_KEYS.has(f.key))

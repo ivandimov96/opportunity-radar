@@ -3,6 +3,10 @@ node_modules
 out
 data/*.db
 data/*.db-*
+# The disposable local PostgreSQL cluster (scripts/pg-local.sh).
+data/pg/
+# Exports that hold real addresses: never in git.
+data/private/
 .env
 .env.local
 *.log
@@ -16,4 +20,4 @@ next-env.d.ts
 .env*
 # The templates are the only settings files kept in the repository.
 !.env.example
-!.env.production.example
+dist

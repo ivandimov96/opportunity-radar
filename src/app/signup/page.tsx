@@ -5,11 +5,14 @@ import { AuthFrame, FormError, SignInButtons } from "@/components/auth-frame";
 import { redirect } from "next/navigation";
 import { PasswordField } from "@/components/password-field";
 import { currentUser, landingAfterSignIn } from "@/lib/auth";
+import { formMemory } from "../form-memory";
 
 export const metadata: Metadata = { title: "Create your account" };
 
-export default async function SignupPage({ searchParams }: { searchParams: Promise<{ error?: string; email?: string; name?: string }> }) {
+export default async function SignupPage({ searchParams }: { searchParams: Promise<{ error?: string }> }) {
   const sp = await searchParams;
+  // What was typed before an error comes back from a cookie of this browser, never from the page's address.
+  const typed = await formMemory();
   const user = await currentUser();
   if (user) redirect(await landingAfterSignIn(user));
   return (
@@ -25,17 +28,25 @@ export default async function SignupPage({ searchParams }: { searchParams: Promi
       <FormError message={sp.error} />
       <SignInButtons verb="Sign up" />
       <form action={signupAction} className="space-y-4">
-        <div>
-          <label className="label" htmlFor="name">
-            Your name
-          </label>
-          <input className="input" id="name" name="name" autoComplete="name" required minLength={2} maxLength={80} defaultValue={sp.name ?? ""} autoFocus={!sp.name} />
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <label className="label" htmlFor="firstName">
+              First name
+            </label>
+            <input className="input" id="firstName" name="firstName" autoComplete="given-name" required maxLength={40} defaultValue={typed.first} autoFocus={!typed.first} />
+          </div>
+          <div>
+            <label className="label" htmlFor="lastName">
+              Last name
+            </label>
+            <input className="input" id="lastName" name="lastName" autoComplete="family-name" required maxLength={40} defaultValue={typed.last} />
+          </div>
         </div>
         <div>
           <label className="label" htmlFor="email">
             Email
           </label>
-          <input className="input" id="email" name="email" type="email" autoComplete="email" required defaultValue={sp.email ?? ""} />
+          <input className="input" id="email" name="email" type="email" autoComplete="email" required defaultValue={typed.email} />
         </div>
         <div>
           <label className="label" htmlFor="password">

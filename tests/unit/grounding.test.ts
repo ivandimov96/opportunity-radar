@@ -32,8 +32,10 @@ const opp = {
 };
 
 describe("quoteAppearsIn", () => {
-  it("matches normalized whitespace, case and curly quotes", () => {
-    expect(quoteAppearsIn("call us   TODAY to schedule", pages[0].text)).toBe(true);
+  it("matches word for word: white space and typographic marks aside, nothing else may differ", () => {
+    expect(quoteAppearsIn("Call us   today to schedule", pages[0].text)).toBe(true);
+    // Another case is another text.
+    expect(quoteAppearsIn("call us TODAY to schedule", pages[0].text)).toBe(false);
     expect(quoteAppearsIn("short", pages[0].text)).toBe(false);
     expect(quoteAppearsIn("We use Tekmetric for scheduling", pages[0].text)).toBe(false);
   });

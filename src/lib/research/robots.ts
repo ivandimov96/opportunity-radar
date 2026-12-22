@@ -5,7 +5,7 @@
  * robots.txt means allowed.
  */
 import robotsParser from "robots-parser";
-import { RESEARCH_USER_AGENT, assertPublicUrl } from "./url-guard";
+import { RESEARCH_USER_AGENT, assertPublicUrl, guardedGet } from "./url-guard";
 
 type Robots = ReturnType<typeof robotsParser>;
 type RobotsFetch = (url: string) => Promise<{ ok: boolean; text: () => Promise<string> }>;
@@ -13,7 +13,9 @@ type RobotsFetch = (url: string) => Promise<{ ok: boolean; text: () => Promise<s
 const cache = new Map<string, Promise<Robots | null>>();
 let fetchImpl: RobotsFetch | null = null;
 
-const defaultFetch: RobotsFetch = (url) => fetch(url, { headers: { "User-Agent": RESEARCH_USER_AGENT, Accept: "text/plain,*/*;q=0.5" }, signal: AbortSignal.timeout(8000), redirect: "follow" });
+// Fetched by this process itself from a site it does not know: every hop is checked, the address at the moment
+// of connecting, redirects only within the same site (src/lib/research/url-guard.ts).
+const defaultFetch: RobotsFetch = (url) => guardedGet(url, { headers: { "User-Agent": RESEARCH_USER_AGENT, Accept: "text/plain,*/*;q=0.5" }, timeoutMs: 8000, maxBytes: 200_000 });
 
 /** Test hook: replace the network call. */
 export function _setRobotsFetch(fn: RobotsFetch | null) {

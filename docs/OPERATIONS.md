@@ -24,8 +24,8 @@ secret, not a key, not a mailbox.
 |---|---|---|
 | Where | this computer, `pnpm dev` | the live deployment |
 | Settings | `.env.development.local` | the host's own settings (Vercel: Project, Settings, Environment Variables, "Production"), or `.env.production.local` on a machine of your own |
-| Template | `.env.example` | `.env.production.example` |
-| Database | the file in `DATABASE_PATH` (`./data/dev.db`) | the hosted Turso database |
+| List of settings | `.env.example` (every setting explained) | "What production must have" below |
+| Database | PostgreSQL on this computer (`scripts/pg-local.sh`, database `radar_dev`) | a hosted PostgreSQL database of its own |
 | Shown as | a "Dev" mark beside the name | nothing |
 
 - Do not keep a plain `.env`: the framework reads it in both environments.
@@ -33,27 +33,66 @@ secret, not a key, not a mailbox.
   development, the production deployment is production, a Vercel preview is
   development, a test run is test. `APP_ENV` overrules it.
 - The app refuses to start when the settings of one are used in the other:
-  development or a test with `TURSO_DATABASE_URL` (the customers' database), or
+  development or a test with a `DATABASE_URL` that is not on this computer (the customers' database), or
   production with the test mailbox. What production still lacks is listed on the
   System page under Environment and printed when the app starts.
 - `pnpm env:check` (or `pnpm env:check production`) reads a settings file and
   says what is filled in and what does not fit. It prints names, never values,
   and warns when a secret is the same in both files.
 - A change reaches production only by a deploy (`pnpm dlx vercel@latest --prod`);
-  a push alone does not deploy. Database migrations apply when the deployed app
-  first opens the database, so a deploy that adds a migration changes the
-  production database: take the change through development and the tests first.
+  a push alone does not deploy. The application never migrates: `pnpm db:migrate`
+  does, with the owner's address, before the new code is started. Take every
+  migration through development and the tests first.
 - Each sign-in app (Google, Microsoft) needs the redirect addresses of both
   environments registered: `http://localhost:3000/...` and `<APP_URL>/...`
-  (the paths are in `.env.production.example`).
-- Production has no worker of its own. Its background work runs by turns: every
-  five minutes the GitHub workflow "Run queued jobs" calls `<APP_URL>/api/jobs/drain`
-  with `CRON_SECRET` (repository secret `CRON_SECRET`, repository variable
-  `APP_URL`; the same secret is set on the host). If replies or follow-ups seem
-  late, look at that workflow's runs first (GitHub, Actions). A turn can also be
-  started by hand there ("Run workflow").
+  (the paths are in the list below).
+- Background work is done by the worker, a process of its own (`pnpm worker`), the same
+  locally and in production. The web application runs none of it: without a worker
+  nothing is researched, written, sent or read. Whether one is alive is on the System
+  page ("Worker"). Until the cutover (docs/migration/STATUS.md) the live site still runs
+  the older code, which worked by turns called from GitHub every five minutes; that
+  schedule, its address and its secret no longer exist in this code.
 - Scripts read the development file (`--env-file=.env.development.local`). Never
   point one at production settings without the founder's word.
+
+### What production must have
+
+Production's values are set on the host, never in a file of the repository. Names only:
+
+| Setting | What it is |
+|---|---|
+| `AUTH_SECRET` | Signs the session cookie. Long random text (`openssl rand -base64 32`). Changing it signs everybody out. |
+| `MAILBOX_SECRET` | Encrypts what customers hand over to open their mailbox (an app password, or the long-lived token of a Microsoft sign-in). To change it: set the new one here and the old one in `MAILBOX_SECRET_OLD`; every stored secret is sealed again with the new key the next time it is read (the worker's round does that within a minute or two); then remove `MAILBOX_SECRET_OLD`. Changed without keeping the old one, every mailbox must be connected again. |
+| `APP_URL` | The public address, with https and no slash at the end. Links in emails and the sign-in redirects use it. |
+| `DATABASE_URL`, `AUTH_DATABASE_URL`, `WORKER_DATABASE_URL`, `DATABASE_OWNER_URL` | The PostgreSQL database, by four roles: the application (`radar_app`: a workspace's data, no rights on the schema), sign-in (`radar_auth`: accounts, passwords, sessions; web application only), the worker (`radar_worker`: runs the queue; worker only, a direct address, not a pooled one) and the owner (migrations only, never in a running process). Each address must end with `?sslmode=verify-full`. The migrations create the four roles as groups; the operator creates a login for each and makes it a member. |
+| `ANTHROPIC_API_KEY`, `SERPER_API_KEY`, `FIRECRAWL_API_KEY` | Keys made for production. Budgets: `AI_SPEND_LIMIT_USD`, `SERPER_CREDIT_BUDGET`, `FIRECRAWL_MONTHLY_CREDIT_BUDGET`. |
+| `GOOGLE_CLIENT_ID`/`_SECRET`, `MICROSOFT_CLIENT_ID`/`_SECRET` | Sign-in. The same apps may serve both environments, but each address must be registered: Google `<APP_URL>/auth/google/callback`; Microsoft `<APP_URL>/auth/microsoft/callback` and `<APP_URL>/auth/microsoft/mailbox/callback`. |
+| `SIGNUP_MODE` | `open` (default) or `waitlist`. |
+| `ACCOUNT_SMTP_HOST`, `_PORT`, `_USER`, `_PASSWORD`, `ACCOUNT_MAIL_FROM` | The sender of the product's own emails (confirm your address, choose a new password). Not a personal mailbox. |
+
+Must not be set in production: `MAIL_PROVIDER=fake` (the app refuses to start),
+`DATABASE_OWNER_URL` in a running process (it is for `pnpm db:migrate` alone; the
+web application and the worker refuse to start with it), `DEV_REMOTE_DATABASE`
+(a development switch), `MAIL_USER` / `MAIL_PASSWORD` (every workspace connects its
+own mailbox in Settings).
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `pnpm dev` | The local database, the web application and the worker together. |
+| `pnpm dev:web`, `pnpm worker` | Each process alone. |
+| `pnpm typecheck`, `pnpm lint` | Types; lint (TypeScript, Next.js and hooks rules; a warning fails it). |
+| `pnpm test`, `test:unit`, `test:integration` | Vitest, no network; every test on a PostgreSQL database of its own. |
+| `pnpm test:e2e` | The browser tests: a fresh database, the built web application and the built worker. |
+| `pnpm build` | Both builds: `build:web` (Next.js) and `build:worker` (one file, `dist/worker/main.mjs`). |
+| `pnpm start`, `pnpm start:worker` | The built web application; the built worker (`node`, no TypeScript at run time). |
+| `pnpm worker:smoke` | Builds the worker, starts it on a database of its own, expects a heartbeat and a clean stop on SIGTERM. |
+| `pnpm verify` | All of the above checks in order. The one command that says the tree is sound. |
+
+The worker stops cleanly: on SIGTERM or SIGINT it takes no new job, finishes the ones
+in hand, removes its heartbeat and exits with 0. A host should give it time for that
+before killing it (the longest job is a research run).
 
 ## Connecting a mailbox
 
@@ -110,23 +149,18 @@ Off until you switch it on (Settings → Automation and budgets):
 
 ### Running unattended
 
-Automation only runs while the worker runs. For a machine that is always on:
+Automation only runs while the worker runs. Two processes, on one machine or two:
 
 ```
-pnpm build
-EMBEDDED_WORKER=false pnpm start     # the pages
-pnpm worker                           # the worker and scheduler, one process only
+pnpm db:migrate                       # once per release, with the owner's address
+pnpm build && pnpm start              # the pages
+pnpm worker                           # the queue and the scheduler
 ```
 
-or simply `pnpm start` with the embedded worker. Use a host with a persistent
-disk (or Turso: `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`), HTTPS, `AUTH_SECRET`
-set, and exactly one worker. Sending hours are the host's local time: set `TZ`.
-
-The worker lives in the app process, so automation and queued sends only run
-while the app is running. `EMBEDDED_WORKER=false` plus `pnpm worker` runs it as
-a separate process. For unattended operation use a small always-on host with a
-persistent disk, HTTPS and authentication in front; do not use a serverless
-deployment for this (no long-lived worker, and sending is disabled there).
+The worker stops cleanly on SIGTERM: it takes no new job and finishes the ones in hand.
+More than one worker may run: each job is still run once, and emails and inbox reads
+stay one at a time per workspace. The web application can run on a serverless host; the
+worker cannot, it has to stay up. Sending hours are the worker's local time: set `TZ`.
 
 ## Budgets and measured costs
 
@@ -170,12 +204,24 @@ $0.13 per business that has a public email, nothing for the others.
 
 ## Database
 
-- A SQLite file (`DATABASE_PATH`, default `./data/radar.db`). Migrations in
-  `drizzle/` apply automatically when the app opens the database.
-- After a schema change: `pnpm exec drizzle-kit generate --name <change>`; data
-  fixes are appended to the generated SQL by hand.
-- Backup: stop the app and copy the `.db` file with its `-wal` and `-shm` files,
-  or `sqlite3 data/dev.db ".backup 'backup.db'"` while it runs.
+- PostgreSQL 17. Locally: a cluster of its own in `data/pg`, on 127.0.0.1:54329
+  (`pnpm db:pg:start`, `db:pg:stop`, `db:pg:status`; `db:pg:reset` deletes it).
+  `pnpm db:studio` opens a viewer on the data; `pnpm db:seed` adds fictional
+  sample businesses to `radar_dev`.
+- Migrations are in `drizzle/pg` and are applied by `pnpm db:migrate` as the
+  owner, never by the application. Locally the owner is `radar_owner`, who is no
+  superuser, as on a hosted database; `radar_admin` is the local cluster's superuser
+  and is used only to create databases, by the tests to arrange and check, and by
+  the viewer.
+- Connections, per process: the web application up to 8 (`DATABASE_POOL_MAX`) plus 3
+  for sign-in (`AUTH_POOL_MAX`); the worker up to 8 for the work plus up to 10 for the
+  queue (the queue library's own pool). Add them up over every instance before choosing a
+  database plan.
+- A script works on the product's own workspace unless `RADAR_WORKSPACE=<id>` names
+  another.
+- After a schema change: `pnpm db:generate --name <change>`, then read the SQL;
+  roles, row-level security and data fixes are added to it by hand.
+- Backup of the local database: `pg_dump -h 127.0.0.1 -p 54329 -U radar_admin radar_dev > backup.sql`.
 - Removing a business ("Remove" on its page, or "Remove shown" on the Not a fit
   view) deletes it with its research and unsent emails, and remembers it so
   later searches and imports leave it out. Settings → Do not contact lists the
@@ -207,6 +253,9 @@ $0.13 per business that has a public email, nothing for the others.
 
 - Since 2026-11-20 (decision D55) the signature is your own text and no opt-out sentence is added after
   it; add one to your signature if you want it. What follows describes the earlier default.
+- Since 2026-12-08 (decision D75) the postal address is not put under the name either: it is asked for
+  and kept on file. Commercial email must carry a postal address in some countries (the United States
+  among them): whoever sends to such a country adds it to their own signature.
 - Every email carries your name, your company if you gave one, postal address and a plain way to opt
   out; opt-outs are recognised by a fixed rule and suppressed immediately and
   permanently; bounced addresses are suppressed.

@@ -42,6 +42,8 @@ export interface PageContent {
   latestYear: number | null;
   /** First 4000 chars of raw HTML, for platform fingerprints (never shown to the model). */
   rawHtmlSample?: string;
+  /** The language the page declares for itself (<html lang>), as written; null when it declares none. */
+  lang?: string | null;
 }
 
 const EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
@@ -151,7 +153,6 @@ function cleanText(raw: string) {
     .trim();
 }
 
-const YEAR_RE = /\b(19[89]\d|20[0-4]\d)\b/g;
 
 export function latestYearIn(text: string, html: string): number | null {
   const now = new Date().getFullYear();
@@ -236,6 +237,13 @@ export function extractPage(html: string, baseUrl: string): PageContent {
   });
 
   $("script,style,noscript,svg,iframe,template").remove();
+  // What a visitor cannot see is not what the business says to its visitors: text hidden by an attribute or an
+  // inline style is left out (it is also where instructions aimed at a reading machine are usually put).
+  $("[hidden],[aria-hidden='true']").remove();
+  $("[style]").each((_, el) => {
+    const style = ($(el).attr("style") ?? "").toLowerCase().replace(/\s+/g, "");
+    if (/display:none|visibility:hidden|font-size:0(?:px|em|rem|%)?(?:;|$)|opacity:0(?:\.0+)?(?:;|$)/.test(style)) $(el).remove();
+  });
   // `.text()` joins text nodes with nothing in between, so "<p>312-2177</p><span>info@x.com</span>" would read
   // "312-2177info@x.com". Separate elements with whitespace (line breaks for <br>), except pure inline formatting.
   $("br").replaceWith("\n");
@@ -263,7 +271,7 @@ export function extractPage(html: string, baseUrl: string): PageContent {
   }
   const hasChatWidget = [...resourceHosts].some((h) => /tawk\.to|intercom|drift\.com|livechat|tidio|podium|birdeye|hubspot|crisp\.chat|zendesk|smith\.ai/.test(h));
 
-  return { title, metaDescription, text, links, emails: [...emails], phones: [...phones], resourceHosts: [...resourceHosts], forms, hasChatWidget, jsonLd, generator, hasViewport, latestYear: latestYearIn(fullText, html), rawHtmlSample: html.slice(0, 4000) };
+  return { title, metaDescription, text, links, emails: [...emails], phones: [...phones], resourceHosts: [...resourceHosts], forms, hasChatWidget, jsonLd, generator, hasViewport, latestYear: latestYearIn(fullText, html), rawHtmlSample: html.slice(0, 4000), lang: ($("html").attr("lang") ?? "").trim().slice(0, 35) || null };
 }
 
 export type PageKind = "home" | "about" | "services" | "contact" | "pricing" | "booking" | "process" | "forms" | "careers" | "faq" | "fleet" | "financing" | "reviews" | "other";

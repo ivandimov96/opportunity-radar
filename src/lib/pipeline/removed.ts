@@ -8,7 +8,7 @@
  * from another's searches.
  */
 import { and, desc, eq, inArray } from "drizzle-orm";
-import { getDb } from "@/db/client";
+import { getDb, firstRow, batch } from "@/db/client";
 import { businesses, businessSources, outreachDrafts, removedBusinesses } from "@/db/schema";
 import { normalizeCity, normalizeName, normalizePhone, websiteDomain, normalizeWebsite } from "@/lib/discovery/normalize";
 import { newId } from "@/lib/ids";
@@ -22,13 +22,13 @@ export type RemoveResult = { ok: true; name: string } | { ok: false; error: stri
 export async function removeBusiness(id: string, note?: string | null): Promise<RemoveResult> {
   const db = await getDb();
   const ws = await workspaceId();
-  const b = await db.select().from(businesses).where(and(eq(businesses.id, id), eq(businesses.workspaceId, ws))).get();
+  const b = await db.select().from(businesses).where(and(eq(businesses.id, id), eq(businesses.workspaceId, ws))).then(firstRow);
   if (!b) return { ok: false, error: "That business no longer exists." };
-  const emailed = await db.select({ id: outreachDrafts.id }).from(outreachDrafts).where(and(eq(outreachDrafts.businessId, id), inArray(outreachDrafts.status, OUTBOUND_COMMITTED))).limit(1).get();
+  const emailed = await db.select({ id: outreachDrafts.id }).from(outreachDrafts).where(and(eq(outreachDrafts.businessId, id), inArray(outreachDrafts.status, OUTBOUND_COMMITTED))).limit(1).then(firstRow);
   if (emailed) return { ok: false, error: `${b.name} was already emailed, so its record is kept. Move it to "Lost" on the pipeline instead.` };
-  const sources = await db.select({ provider: businessSources.provider, providerId: businessSources.providerId }).from(businessSources).where(eq(businessSources.businessId, id)).all();
+  const sources = await db.select({ provider: businessSources.provider, providerId: businessSources.providerId }).from(businessSources).where(eq(businessSources.businessId, id));
   // One batch: the memory of the business is written and the business deleted together (see src/db/client.ts).
-  await db.batch([
+  await batch((db) => [
     db.insert(removedBusinesses).values({
       id: newId(),
       workspaceId: ws,
@@ -57,7 +57,7 @@ export interface RemovedMatchInput {
 
 /** The removed business a newly found record corresponds to, if any: same listing, same website, same phone, or same name in the same city. */
 export async function findRemoved(db: Db, m: RemovedMatchInput): Promise<RemovedRow | null> {
-  const all = await db.select().from(removedBusinesses).where(eq(removedBusinesses.workspaceId, await workspaceId())).all();
+  const all = await db.select().from(removedBusinesses).where(eq(removedBusinesses.workspaceId, await workspaceId()));
   if (!all.length) return null;
   const ids = new Set((m.sources ?? []).filter((s) => s.providerId).map((s) => `${s.provider}:${s.providerId}`));
   const domain = m.websiteDomain ?? websiteDomain(normalizeWebsite(m.website ?? null));
@@ -75,11 +75,11 @@ export async function findRemoved(db: Db, m: RemovedMatchInput): Promise<Removed
 
 export async function listRemoved(limit = 200): Promise<RemovedRow[]> {
   const db = await getDb();
-  return db.select().from(removedBusinesses).where(eq(removedBusinesses.workspaceId, await workspaceId())).orderBy(desc(removedBusinesses.removedAt)).limit(limit).all();
+  return db.select().from(removedBusinesses).where(eq(removedBusinesses.workspaceId, await workspaceId())).orderBy(desc(removedBusinesses.removedAt)).limit(limit);
 }
 
 /** Forget that a business was removed, so a later search may find and save it again. */
 export async function allowAgain(id: string): Promise<void> {
   const db = await getDb();
-  await db.delete(removedBusinesses).where(and(eq(removedBusinesses.id, id), eq(removedBusinesses.workspaceId, await workspaceId()))).run();
+  await db.delete(removedBusinesses).where(and(eq(removedBusinesses.id, id), eq(removedBusinesses.workspaceId, await workspaceId())));
 }

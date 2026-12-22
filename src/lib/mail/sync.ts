@@ -8,7 +8,7 @@
  * that email's business.
  */
 import { and, eq, inArray, isNotNull } from "drizzle-orm";
-import { getDb } from "@/db/client";
+import { getDb, firstRow } from "@/db/client";
 import { businesses, emailEvents, inboundEmails, outreachDrafts } from "@/db/schema";
 import { newId, nowIso } from "@/lib/ids";
 import { enqueueJob } from "@/lib/jobs/queue";
@@ -47,8 +47,7 @@ export async function syncMailbox(): Promise<SyncResult> {
   const sent: SentDraft[] = await db
     .select({ id: outreachDrafts.id, businessId: outreachDrafts.businessId, messageId: outreachDrafts.messageId, toEmail: outreachDrafts.toEmail, sentAt: outreachDrafts.sentAt, step: outreachDrafts.step, subject: outreachDrafts.subject, campaignId: outreachDrafts.campaignId })
     .from(outreachDrafts)
-    .where(and(inArray(outreachDrafts.businessId, mine), inArray(outreachDrafts.status, ["sent", "bounced"]), isNotNull(outreachDrafts.messageId), isNotNull(outreachDrafts.sentAt)))
-    .all();
+    .where(and(inArray(outreachDrafts.businessId, mine), inArray(outreachDrafts.status, ["sent", "bounced"]), isNotNull(outreachDrafts.messageId), isNotNull(outreachDrafts.sentAt)));
   if (!sent.length) return result; // nothing was sent, so nothing in the inbox can belong to outreach
 
   // Every mailbox of the workspace is read, each from where it was left. One that cannot be read does not stop the others.
@@ -80,7 +79,7 @@ export async function syncMailbox(): Promise<SyncResult> {
 
   for (const msg of messages.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.uid - b.uid))) {
     if (own.has(msg.from.address)) continue;
-    if (await db.select({ id: inboundEmails.id }).from(inboundEmails).where(eq(inboundEmails.messageId, msg.messageId)).get()) continue;
+    if (await db.select({ id: inboundEmails.id }).from(inboundEmails).where(eq(inboundEmails.messageId, msg.messageId)).then(firstRow)) continue;
 
     if (isBounce(msg)) {
       const hay = `${msg.rawHead}\n${msg.text}`;
@@ -110,8 +109,7 @@ export async function syncMailbox(): Promise<SyncResult> {
     await db
       .insert(inboundEmails)
       .values({ id, businessId: draft.businessId, draftId: draft.id, messageId: msg.messageId, inReplyTo: msg.inReplyTo, fromEmail: msg.from.address, fromName: msg.from.name || null, subject: msg.subject, bodyText: msg.text, receivedAt: msg.date, kind: auto ? "auto_reply" : "reply", matchedBy: threadRef ? "thread" : "address" })
-      .onConflictDoNothing()
-      .run();
+      .onConflictDoNothing();
     if (auto) {
       result.autoReplies++;
       // Nobody is reading: the next email of the sequence waits a week from the automatic reply instead of landing in an empty office.
@@ -125,7 +123,7 @@ export async function syncMailbox(): Promise<SyncResult> {
     await logActivity(draft.businessId, "email", `Reply received from ${msg.from.name || msg.from.address}: ${preview}`, { inboundId: id, matchedBy: threadRef ? "thread" : "address" });
     await markReplied(draft.businessId);
     // A reply ends the sequence: what was written ahead but not sent is withdrawn.
-    await db.update(outreachDrafts).set({ status: "archived", updatedAt: nowIso() }).where(and(eq(outreachDrafts.businessId, draft.businessId), inArray(outreachDrafts.step, [...PENDING_ON_REPLY]), inArray(outreachDrafts.status, ["needs_review", "ready", "approved", "excluded"]))).run();
+    await db.update(outreachDrafts).set({ status: "archived", updatedAt: nowIso() }).where(and(eq(outreachDrafts.businessId, draft.businessId), inArray(outreachDrafts.step, [...PENDING_ON_REPLY]), inArray(outreachDrafts.status, ["needs_review", "ready", "approved", "excluded"])));
     await setNextAction(draft.businessId, `Read and answer the reply from ${msg.from.name || msg.from.address}`, nowIso(), undefined, `reply:${id}`);
     await enqueueJob("process_reply", { inboundId: id }, { idempotencyKey: `reply:${id}` });
   }
@@ -140,12 +138,12 @@ async function recordBounce(draft: SentDraft, msg: InboundMessage) {
   const db = await getDb();
   const hard = isHardBounce(msg);
   const reason = stripQuoted(msg.text).replace(/\s+/g, " ").slice(0, 300) || msg.subject;
-  await db.insert(inboundEmails).values({ id: newId(), businessId: draft.businessId, draftId: draft.id, messageId: msg.messageId, inReplyTo: msg.inReplyTo, fromEmail: msg.from.address, fromName: msg.from.name || null, subject: msg.subject, bodyText: msg.text, receivedAt: msg.date, kind: "bounce", matchedBy: "thread", handledAt: nowIso() }).onConflictDoNothing().run();
-  await db.update(outreachDrafts).set({ status: "bounced", lastError: `${hard ? "Bounced" : "Bounced (temporary)"}: ${reason}`, updatedAt: nowIso() }).where(eq(outreachDrafts.id, draft.id)).run();
-  await db.insert(emailEvents).values({ id: newId(), draftId: draft.id, businessId: draft.businessId, type: "bounced", detail: { hard, from: msg.from.address, subject: msg.subject } }).run();
+  await db.insert(inboundEmails).values({ id: newId(), businessId: draft.businessId, draftId: draft.id, messageId: msg.messageId, inReplyTo: msg.inReplyTo, fromEmail: msg.from.address, fromName: msg.from.name || null, subject: msg.subject, bodyText: msg.text, receivedAt: msg.date, kind: "bounce", matchedBy: "thread", handledAt: nowIso() }).onConflictDoNothing();
+  await db.update(outreachDrafts).set({ status: "bounced", lastError: `${hard ? "Bounced" : "Bounced (temporary)"}: ${reason}`, updatedAt: nowIso() }).where(eq(outreachDrafts.id, draft.id));
+  await db.insert(emailEvents).values({ id: newId(), draftId: draft.id, businessId: draft.businessId, type: "bounced", detail: { hard, from: msg.from.address, subject: msg.subject } });
   if (hard && draft.toEmail) {
     await addSuppression(draft.toEmail, "bounced", "The address rejected an outreach email");
-    await db.update(businesses).set({ emailStatus: "invalid", updatedAt: nowIso() }).where(eq(businesses.id, draft.businessId)).run();
+    await db.update(businesses).set({ emailStatus: "invalid", updatedAt: nowIso() }).where(eq(businesses.id, draft.businessId));
   }
   await logActivity(draft.businessId, "email", `The email to ${draft.toEmail} bounced${hard ? " (the address does not accept mail; it will not be written to again)" : " (temporary problem at the recipient)"}.`, { draftId: draft.id, hard });
   if (hard && draft.step === 0) await markNotReached(draft.businessId);

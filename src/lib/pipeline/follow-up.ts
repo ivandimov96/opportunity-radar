@@ -112,13 +112,12 @@ export async function planFollowUps(now = new Date()): Promise<FollowUpRun> {
     .from(prospects)
     .innerJoin(businesses, eq(businesses.id, prospects.businessId))
     // A business that was only found and never touched has nothing to follow up: it waits in the list with the others.
-    .where(and(eq(businesses.workspaceId, ws), sql`not (${prospects.stage} in ('discovered', 'researching') and ${businesses.status} in ('new', 'queued', 'investigating') and ${prospects.nextAction} is null)`))
-    .all();
+    .where(and(eq(businesses.workspaceId, ws), sql`not (${prospects.stage} in ('discovered', 'researching') and ${businesses.status} in ('new', 'queued', 'investigating') and ${prospects.nextAction} is null)`));
   if (!rows.length) return out;
   const mine = db.select({ id: businesses.id }).from(businesses).where(eq(businesses.workspaceId, ws));
   const [draftRows, replyRows] = await Promise.all([
-    db.select({ id: outreachDrafts.id, businessId: outreachDrafts.businessId, step: outreachDrafts.step, status: outreachDrafts.status, sentAt: outreachDrafts.sentAt }).from(outreachDrafts).where(and(inArray(outreachDrafts.businessId, mine), notInArray(outreachDrafts.status, ["archived", "excluded"]))).all(),
-    db.select({ id: inboundEmails.id, businessId: inboundEmails.businessId, receivedAt: inboundEmails.receivedAt, handledAt: inboundEmails.handledAt }).from(inboundEmails).where(and(inArray(inboundEmails.businessId, mine), eq(inboundEmails.kind, "reply"))).orderBy(inboundEmails.receivedAt).all(),
+    db.select({ id: outreachDrafts.id, businessId: outreachDrafts.businessId, step: outreachDrafts.step, status: outreachDrafts.status, sentAt: outreachDrafts.sentAt }).from(outreachDrafts).where(and(inArray(outreachDrafts.businessId, mine), notInArray(outreachDrafts.status, ["archived", "excluded"]))),
+    db.select({ id: inboundEmails.id, businessId: inboundEmails.businessId, receivedAt: inboundEmails.receivedAt, handledAt: inboundEmails.handledAt }).from(inboundEmails).where(and(inArray(inboundEmails.businessId, mine), eq(inboundEmails.kind, "reply"))).orderBy(inboundEmails.receivedAt),
   ]);
   const drafts = new Map<string, FollowUpState["drafts"]>();
   for (const d of draftRows) drafts.set(d.businessId, [...(drafts.get(d.businessId) ?? []), d]);
@@ -133,11 +132,11 @@ export async function planFollowUps(now = new Date()): Promise<FollowUpRun> {
     const want = plannedAction({ stage: r.stage, status: r.status, verdict: r.verdict, drafts: drafts.get(r.id) ?? [], openReply: open.get(r.id) ?? null, lastReplyId: lastReply.get(r.id) ?? null }, settings, now);
     if (want && r.key === want.key && r.action) continue; // already planned (and possibly pushed back by the operator)
     if (want && want.key !== r.done) {
-      await db.update(prospects).set({ nextAction: want.text, nextActionAt: want.at.toISOString(), nextActionKey: want.key }).where(and(eq(prospects.businessId, r.id), r.key ? eq(prospects.nextActionKey, r.key) : isNull(prospects.nextActionKey))).run();
+      await db.update(prospects).set({ nextAction: want.text, nextActionAt: want.at.toISOString(), nextActionKey: want.key }).where(and(eq(prospects.businessId, r.id), r.key ? eq(prospects.nextActionKey, r.key) : isNull(prospects.nextActionKey)));
       out.planned++;
     } else if (r.action && r.key) {
       // What was planned no longer applies (the email was sent, the reply answered, the stage moved on).
-      await db.update(prospects).set({ nextAction: null, nextActionAt: null, nextActionKey: null }).where(and(eq(prospects.businessId, r.id), eq(prospects.nextActionKey, r.key))).run();
+      await db.update(prospects).set({ nextAction: null, nextActionAt: null, nextActionKey: null }).where(and(eq(prospects.businessId, r.id), eq(prospects.nextActionKey, r.key)));
       out.cleared++;
     }
   }
@@ -147,5 +146,5 @@ export async function planFollowUps(now = new Date()): Promise<FollowUpRun> {
 /** Marks the planned action of a business as done by the operator, so the same one is not planned again. */
 export async function rememberDone(businessId: string): Promise<void> {
   const db = await getDb();
-  await db.update(prospects).set({ nextActionDone: sql`${prospects.nextActionKey}`, nextActionKey: null }).where(and(eq(prospects.businessId, businessId), ne(prospects.nextActionKey, ""))).run();
+  await db.update(prospects).set({ nextActionDone: sql`${prospects.nextActionKey}`, nextActionKey: null }).where(and(eq(prospects.businessId, businessId), ne(prospects.nextActionKey, "")));
 }

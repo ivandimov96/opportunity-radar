@@ -9,7 +9,7 @@
  * whole state would mean millions of rows; the form asks for a city instead.
  */
 import { eq } from "drizzle-orm";
-import { getDb } from "@/db/client";
+import { getDb, firstRow } from "@/db/client";
 import { geocodeCache } from "@/db/schema";
 import { getConfig } from "@/lib/config";
 import { countryName, defaultRadiusKm, findPlace, regionName } from "@/lib/geo/world";
@@ -52,7 +52,7 @@ export async function geocodeArea(parts: { city?: string | null; region?: string
   const q = [parts.city, state, countryName(parts.country)].filter(Boolean).join(", ");
   const key = `nominatim2:${parts.country.toLowerCase()}:${q.toLowerCase()}`;
   const db = await getDb();
-  const cached = await db.select().from(geocodeCache).where(eq(geocodeCache.key, key)).get();
+  const cached = await db.select().from(geocodeCache).where(eq(geocodeCache.key, key)).then(firstRow);
   if (cached && typeof (cached.value as unknown as GeoArea).lat === "number") return cached.value as unknown as GeoArea;
 
   const wait = 1100 - (Date.now() - lastNominatimAt);
@@ -77,7 +77,7 @@ export async function geocodeArea(parts: { city?: string | null; region?: string
   const [s, n, w, e] = data[0].boundingbox.map(Number);
   const value: GeoArea = { south: s, north: n, west: w, east: e, displayName: data[0].display_name, lat: Number(data[0].lat), lon: Number(data[0].lon) };
   const stored = value as unknown as Record<string, unknown>;
-  await db.insert(geocodeCache).values({ key, value: stored }).onConflictDoUpdate({ target: geocodeCache.key, set: { value: stored } }).run();
+  await db.insert(geocodeCache).values({ key, value: stored }).onConflictDoUpdate({ target: geocodeCache.key, set: { value: stored } });
   return value;
 }
 

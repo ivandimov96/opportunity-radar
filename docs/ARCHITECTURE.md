@@ -3,6 +3,92 @@
 Current as of 2026-11-20. The code is the source of truth; this document says
 where things are and why they are shaped the way they are.
 
+## The foundations (since the migration of 2026-12-22)
+
+This section describes what the product stands on now. Where a later section of this file says something
+else about the database, the job runner, sign-in or sending, this section is the current one; the journey
+itself (find, research, one idea, write, check, review, send, replies, pipeline) is as described below.
+Decisions D78 to D86 in `DECISIONS.md` give the reasons.
+
+### Two processes, one database
+
+| | The web application | The worker |
+|---|---|---|
+| What | Next.js: pages, forms, the three small API routes | `apps/worker/main.ts`: runs every job and the scheduler's round once a minute |
+| Serves HTTP | Yes | No |
+| Loads React or Next.js | Yes | No (a test follows its imports; its build fails otherwise) |
+| Database roles | `radar_app` for data, `radar_auth` for sign-in | `radar_app` for data, `radar_worker` for the queue |
+| Stops | With the request | On SIGTERM it takes no new job, finishes those in hand, exits with 0 |
+
+They share the code in `src/lib` and `src/db` and nothing else: no memory, no files. What one tells the
+other goes through the database: a job's row, and a wake-up for the worker in the same transaction.
+
+### Whose data a statement may touch
+
+Every statement runs in a short transaction that names one workspace; the database shows a table's rows only
+to their workspace (row-level security, forced, also on the tables' owner). Code that names no workspace and
+has nobody signed in is refused. The few places that look across workspaces ask for the system scope by
+name: the queue, the product's budgets and usage, the list of workspaces for the scheduler's round, billing
+events. Sign-in has a connection and a role of its own; the application's role cannot open a credential.
+
+### A job, from queued to done
+
+1. Code stores the job (its kind, a payload that fits the kind's contract, the workspace) and, in the same
+   transaction, asks for it to be run (`radar_enqueue`, the application's only way into the queue).
+2. The worker receives one task per job, carrying the job's id and nothing else.
+3. It claims the job's own row (queued to running, one statement). Whoever loses that race does nothing.
+4. The payload is checked against its contract; a version this worker does not know goes back untouched.
+5. The handler runs as the job's workspace, under a time limit.
+6. Done; or failed for good; or put back with a wait that grows, is spread, and follows the provider's
+   Retry-After. A finite number of tries.
+7. A job left "running" by a worker that died is put back by the next round.
+
+Heavy work has two lanes per workspace; mail is one at a time per workspace.
+
+### What a paid step costs, before it is taken
+
+The model, the map search and website reading each set the most a call can cost aside in the cost ledger
+before the call, under a lock, against the month's budget over every workspace; then settle what it did
+cost, give back what a refusal did not charge, or leave it as "not known" when no answer came (a person
+decides those on the System page). Two jobs cannot both take the last of a budget.
+
+### An email, from written to out
+
+| State | Meaning |
+|---|---|
+| needs_review / ready | Written and checked; ready means every check passed |
+| approved | A person (or, where allowed, the product) approved exactly this text to this address; the approval holds a digest of it |
+| queued (pending) | Given a time inside the sending hours and its Message-ID |
+| sending (dispatching) | Claimed by one run; the decision to send was asked again a moment before |
+| sent (accepted) | The mail server took it. Not "delivered": that is only ever known from what comes back |
+| failed (rejected / canceled / unknown) | Refused outright; or stopped by the decision; or the attempt ended without an answer |
+| bounced | The receiving server said the address does not exist; the address goes on the do-not-contact list |
+
+"Unknown" is never sent again on a guess: the mailbox's Sent folder is asked first, when the attempt is
+taken up again and when a person presses Retry. One email per business and step can be queued, sending or
+sent; the database refuses a second.
+
+The decision to send is one function (`src/lib/outreach/decision.ts`) for every caller. For the product to
+send on its own, three things must agree: the deployment's switch, the owner's dated go-ahead, and a mailbox
+of a kind that is allowed. Otherwise a person sends each batch.
+
+### What a fact rests on
+
+A page read from a website is stored as a version: its text as extracted by fixed rules (what a visitor can
+see), a digest of it, never changed afterwards. A fact from the model is kept only with a quote that is on
+that page word for word; what is stored is the slice of the page, with its position. Before an email is
+written, each quote is checked against its page version again; one that no longer holds is left out.
+
+### Trade-offs accepted in the foundations
+
+- Three round trips per statement (open the transaction with its workspace, the statement, commit). Simple
+  and safe with a pooled connection; slower than one. Not measured against a hosted database.
+- The request guard asks the database who is signed in on every request.
+- Six kinds of job, not twelve. Research is two resumable steps inside one job.
+- One model call for research (facts, observations and the idea together).
+- Page text and HTML live in PostgreSQL, with a retention rule, not in an object store.
+- Mailboxes are reached over SMTP and IMAP only.
+
 ## The shape of it
 
 One Next.js process serves the pages and server actions and runs a background

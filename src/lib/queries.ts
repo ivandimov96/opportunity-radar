@@ -1,11 +1,9 @@
 /** Read-side queries for pages. Kept in one place so pages stay thin. Searches and businesses (and what hangs off a business) are read for the acting workspace only. */
-import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, like, lte, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
-import { getDb } from "@/db/client";
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, ilike, lte, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { getDb, firstRow } from "@/db/client";
 import { FIRST_WORKSPACE_ID, activities, businesses, businessSources, facts, inboundEmails, investigations, jobs, observations, opportunities, outreachDrafts, pages, prospects, searchCandidates, searchResults, searches } from "@/db/schema";
-import { usageSummary } from "@/lib/ai/usage";
 import { getConfig } from "@/lib/config";
 import { MACHINE_STAGES, PIPELINE_STAGE_KEYS } from "@/lib/pipeline/stages";
-import { priorityScore } from "@/lib/scoring/score";
 import { getSettings, missingSenderDetails } from "@/lib/settings";
 import { settingsHref } from "@/lib/settings-nav";
 import { mailboxFor } from "@/lib/mail";
@@ -52,28 +50,28 @@ export interface SearchListFilters {
 export async function listSearches(f: SearchListFilters = {}) {
   const db = await getDb();
   const conds = [eq(searches.workspaceId, await workspaceId())];
-  if (f.q) conds.push(or(like(searches.name, `%${f.q}%`), like(searches.city, `%${f.q}%`), like(searches.region, `%${f.q}%`), like(searches.industry, `%${f.q}%`))!);
+  if (f.q) conds.push(or(ilike(searches.name, `%${f.q}%`), ilike(searches.city, `%${f.q}%`), ilike(searches.region, `%${f.q}%`), ilike(searches.industry, `%${f.q}%`))!);
   if (f.from) conds.push(sql`${searches.createdAt} >= ${f.from}`);
   if (f.to) conds.push(sql`${searches.createdAt} <= ${f.to}`);
   const dir = f.dir === "asc" ? asc : desc;
-  const order = { created: searches.createdAt, name: sql`lower(${searches.name})`, results: sql`coalesce(json_extract(${searches.stats}, '$.total'), -1)`, status: searches.status }[f.sort ?? "created"];
+  const order = { created: searches.createdAt, name: sql`lower(${searches.name})`, results: sql`coalesce((${searches.stats} ->> 'total')::numeric, -1)`, status: searches.status }[f.sort ?? "created"];
   const where = and(...conds);
   const pageSize = f.pageSize ?? 500;
   const page = f.page ?? 1;
-  const rows = await db.select().from(searches).where(where).orderBy(dir(order), desc(searches.createdAt)).limit(pageSize).offset((page - 1) * pageSize).all();
-  const total = (await db.select({ n: sql<number>`count(*)` }).from(searches).where(where).get())?.n ?? rows.length;
+  const rows = await db.select().from(searches).where(where).orderBy(dir(order), desc(searches.createdAt)).limit(pageSize).offset((page - 1) * pageSize);
+  const total = (await db.select({ n: sql<number>`count(*)` }).from(searches).where(where).then(firstRow))?.n ?? rows.length;
   return { rows, total, page, pageSize };
 }
 
 export async function getSearchWithResults(id: string, f: { q?: string; sort?: "priority" | "lead" | "name" | "status" | "rank"; dir?: "asc" | "desc" } = {}) {
   const db = await getDb();
   const ws = await workspaceId();
-  const search = await db.select().from(searches).where(and(eq(searches.id, id), eq(searches.workspaceId, ws))).get();
+  const search = await db.select().from(searches).where(and(eq(searches.id, id), eq(searches.workspaceId, ws))).then(firstRow);
   if (!search) return null;
   const dr = await draftSubquery();
   const op = await oppSubquery();
   const conds = [eq(searchResults.searchId, id), eq(businesses.workspaceId, ws)];
-  if (f.q) conds.push(or(like(businesses.name, `%${f.q}%`), like(businesses.city, `%${f.q}%`), like(businesses.websiteDomain, `%${f.q}%`), like(businesses.street, `%${f.q}%`))!);
+  if (f.q) conds.push(or(ilike(businesses.name, `%${f.q}%`), ilike(businesses.city, `%${f.q}%`), ilike(businesses.websiteDomain, `%${f.q}%`), ilike(businesses.street, `%${f.q}%`))!);
   const dir = f.dir === "asc" ? asc : desc;
   const order = { priority: sql`coalesce(${businesses.priority}, -1)`, lead: sql`coalesce(${businesses.leadScore}, -1)`, name: sql`lower(${businesses.name})`, status: businesses.status, rank: searchResults.rank }[f.sort ?? "priority"];
   const rows = await db
@@ -84,13 +82,12 @@ export async function getSearchWithResults(id: string, f: { q?: string; sort?: "
     .leftJoin(op, eq(op.businessId, businesses.id))
     .leftJoin(dr, eq(dr.businessId, businesses.id))
     .where(and(...conds))
-    .orderBy(dir(order), desc(sql`coalesce(${businesses.leadScore}, -1)`), searchResults.rank)
-    .all();
-  const job = (await db.select().from(jobs).where(and(eq(jobs.type, "discover_search"), sql`json_extract(${jobs.payload}, '$.searchId') = ${id}`)).orderBy(desc(jobs.createdAt)).limit(1).get()) ?? null;
+    .orderBy(dir(order), desc(sql`coalesce(${businesses.leadScore}, -1)`), searchResults.rank);
+  const job = (await db.select().from(jobs).where(and(eq(jobs.type, "discover_search"), sql`(${jobs.payload} ->> 'searchId') = ${id}`)).orderBy(desc(jobs.createdAt)).limit(1).then(firstRow)) ?? null;
   const ids = rows.map((r) => r.business.id);
-  const topOpps = ids.length ? await db.select({ businessId: opportunities.businessId, title: opportunities.title, category: opportunities.category, source: opportunities.source }).from(opportunities).where(and(inArray(opportunities.businessId, ids), eq(opportunities.rank, 1))).all() : [];
-  const invs = ids.length ? await db.select().from(investigations).where(inArray(investigations.businessId, ids)).orderBy(desc(investigations.startedAt)).all() : [];
-  const srcs = ids.length ? await db.select({ businessId: businessSources.businessId, provider: businessSources.provider }).from(businessSources).where(inArray(businessSources.businessId, ids)).all() : [];
+  const topOpps = ids.length ? await db.select({ businessId: opportunities.businessId, title: opportunities.title, category: opportunities.category, source: opportunities.source }).from(opportunities).where(and(inArray(opportunities.businessId, ids), eq(opportunities.rank, 1))) : [];
+  const invs = ids.length ? await db.select().from(investigations).where(inArray(investigations.businessId, ids)).orderBy(desc(investigations.startedAt)) : [];
+  const srcs = ids.length ? await db.select({ businessId: businessSources.businessId, provider: businessSources.provider }).from(businessSources).where(inArray(businessSources.businessId, ids)) : [];
   const latestInv = new Map<string, (typeof invs)[number]>();
   for (const inv of invs) if (!latestInv.has(inv.businessId)) latestInv.set(inv.businessId, inv);
   const topByBiz = new Map(topOpps.map((o) => [o.businessId, o]));
@@ -175,9 +172,9 @@ export async function businessFilterOptions() {
   const db = await getDb();
   const ws = await workspaceId();
   const [categories, cities, found] = await Promise.all([
-    db.select({ value: businesses.category, n: sql<number>`count(*)` }).from(businesses).where(and(eq(businesses.workspaceId, ws), sql`${businesses.category} is not null and ${businesses.category} != ''`)).groupBy(businesses.category).orderBy(desc(sql`count(*)`), businesses.category).limit(200).all(),
-    db.select({ value: businesses.city, n: sql<number>`count(*)` }).from(businesses).where(and(eq(businesses.workspaceId, ws), sql`${businesses.city} is not null and ${businesses.city} != ''`)).groupBy(businesses.city).orderBy(desc(sql`count(*)`), businesses.city).limit(300).all(),
-    db.select({ id: searches.id, name: searches.name, n: sql<number>`count(${searchResults.businessId})` }).from(searches).innerJoin(searchResults, eq(searchResults.searchId, searches.id)).where(eq(searches.workspaceId, ws)).groupBy(searches.id).orderBy(desc(searches.createdAt)).limit(100).all(),
+    db.select({ value: businesses.category, n: sql<number>`count(*)` }).from(businesses).where(and(eq(businesses.workspaceId, ws), sql`${businesses.category} is not null and ${businesses.category} != ''`)).groupBy(businesses.category).orderBy(desc(sql`count(*)`), businesses.category).limit(200),
+    db.select({ value: businesses.city, n: sql<number>`count(*)` }).from(businesses).where(and(eq(businesses.workspaceId, ws), sql`${businesses.city} is not null and ${businesses.city} != ''`)).groupBy(businesses.city).orderBy(desc(sql`count(*)`), businesses.city).limit(300),
+    db.select({ id: searches.id, name: searches.name, n: sql<number>`count(${searchResults.businessId})` }).from(searches).innerJoin(searchResults, eq(searchResults.searchId, searches.id)).where(eq(searches.workspaceId, ws)).groupBy(searches.id).orderBy(desc(searches.createdAt)).limit(100),
   ]);
   return { categories: categories.map((c) => ({ value: c.value!, n: Number(c.n) })), cities: cities.map((c) => ({ value: c.value!, n: Number(c.n) })), searches: found.map((x) => ({ id: x.id, name: x.name, n: Number(x.n) })) };
 }
@@ -216,7 +213,7 @@ function quickCondition(quick: BusinessFilters["quick"], dr: DraftSub): SQL | un
 /** WHERE clause for the businesses list: text search, the labeled filters, the date range and the quick view. */
 function businessWhere(f: BusinessFilters, dr: DraftSub, ws: string): SQL | undefined {
   const conds: SQL[] = [eq(businesses.workspaceId, ws)];
-  if (f.q) conds.push(or(like(businesses.name, `%${f.q}%`), like(businesses.category, `%${f.q}%`), like(businesses.city, `%${f.q}%`), like(businesses.websiteDomain, `%${f.q}%`), like(businesses.email, `%${f.q}%`), like(businesses.phone, `%${f.q.replace(/\D/g, "") || f.q}%`))!);
+  if (f.q) conds.push(or(ilike(businesses.name, `%${f.q}%`), ilike(businesses.category, `%${f.q}%`), ilike(businesses.city, `%${f.q}%`), ilike(businesses.websiteDomain, `%${f.q}%`), ilike(businesses.email, `%${f.q}%`), ilike(businesses.phone, `%${f.q.replace(/\D/g, "") || f.q}%`))!);
   if (f.industry) conds.push(eq(businesses.industry, f.industry));
   if (f.stage) conds.push(eq(prospects.stage, f.stage));
   if (f.status) conds.push(eq(businesses.status, f.status));
@@ -265,7 +262,7 @@ export async function quickViewCounts(f: BusinessFilters = {}) {
     const cond = quickCondition((key || undefined) as BusinessFilters["quick"], dr);
     return [key || "all", cond ? sql<number>`sum(case when ${cond} then 1 else 0 end)` : sql<number>`count(*)`];
   }));
-  const row = await db.select(cols).from(businesses).leftJoin(prospects, eq(prospects.businessId, businesses.id)).leftJoin(dr, eq(dr.businessId, businesses.id)).where(where).get();
+  const row = await db.select(cols).from(businesses).leftJoin(prospects, eq(prospects.businessId, businesses.id)).leftJoin(dr, eq(dr.businessId, businesses.id)).where(where).then(firstRow);
   return Object.fromEntries(BUSINESS_QUICK_VIEWS.map((key) => [key, Number(row?.[key || "all"] ?? 0)])) as Record<string, number>;
 }
 
@@ -281,8 +278,8 @@ export async function listBusinesses(f: BusinessFilters = {}) {
     name: sql`lower(${businesses.name})`,
     updated: businesses.updatedAt,
     // To the minute: the businesses of one search are saved together, so they stay together and the best come first within it.
-    discovered: sql`substr(${businesses.createdAt}, 1, 16)`,
-    investigated: sql`coalesce(${businesses.investigatedAt}, '')`,
+    discovered: sql`date_trunc('minute', ${businesses.createdAt})`,
+    investigated: sql`coalesce(${businesses.investigatedAt}, '-infinity'::timestamptz)`,
   }[f.sort ?? "priority"];
   const secondary =
     f.sort === "discovered"
@@ -300,39 +297,37 @@ export async function listBusinesses(f: BusinessFilters = {}) {
     .orderBy(dir(orderExpr), secondary, businesses.name);
   const pageSize = f.pageSize ?? f.limit ?? 500;
   const page = f.page ?? 1;
-  const rows = await base.limit(pageSize).offset((page - 1) * pageSize).all();
-  const totalRow = await db.select({ n: sql<number>`count(*)` }).from(businesses).leftJoin(prospects, eq(prospects.businessId, businesses.id)).leftJoin(dr, eq(dr.businessId, businesses.id)).where(where).get();
+  const rows = await base.limit(pageSize).offset((page - 1) * pageSize);
+  const totalRow = await db.select({ n: sql<number>`count(*)` }).from(businesses).leftJoin(prospects, eq(prospects.businessId, businesses.id)).leftJoin(dr, eq(dr.businessId, businesses.id)).where(where).then(firstRow);
   return { rows, total: totalRow?.n ?? rows.length, page, pageSize };
 }
 
 export async function getBusinessDetail(id: string) {
   const db = await getDb();
   const ws = await workspaceId();
-  const business = await db.select().from(businesses).where(and(eq(businesses.id, id), eq(businesses.workspaceId, ws))).get();
+  const business = await db.select().from(businesses).where(and(eq(businesses.id, id), eq(businesses.workspaceId, ws))).then(firstRow);
   if (!business) return null;
-  const sources = await db.select().from(businessSources).where(eq(businessSources.businessId, id)).all();
-  const prospect = (await db.select().from(prospects).where(eq(prospects.businessId, id)).get()) ?? null;
-  const runs = await db.select().from(investigations).where(eq(investigations.businessId, id)).orderBy(desc(investigations.startedAt)).limit(5).all();
+  const sources = await db.select().from(businessSources).where(eq(businessSources.businessId, id));
+  const prospect = (await db.select().from(prospects).where(eq(prospects.businessId, id)).then(firstRow)) ?? null;
+  const runs = await db.select().from(investigations).where(eq(investigations.businessId, id)).orderBy(desc(investigations.startedAt)).limit(5);
   const latest = runs[0] ?? null;
-  const pageRows = latest ? await db.select({ id: pages.id, url: pages.url, finalUrl: pages.finalUrl, kind: pages.kind, statusCode: pages.statusCode, title: pages.title, bytes: pages.bytes, error: pages.error, fetchedAt: pages.fetchedAt, renderer: pages.renderer, credits: pages.credits, hasHtml: sql<number>`case when ${pages.html} is null then 0 else 1 end`, textLength: sql<number>`length(coalesce(${pages.text}, ''))` }).from(pages).where(eq(pages.investigationId, latest.id)).all() : [];
+  const pageRows = latest ? await db.select({ id: pages.id, url: pages.url, finalUrl: pages.finalUrl, kind: pages.kind, statusCode: pages.statusCode, title: pages.title, bytes: pages.bytes, error: pages.error, fetchedAt: pages.fetchedAt, renderer: pages.renderer, credits: pages.credits, hasHtml: sql<number>`case when ${pages.html} is null then 0 else 1 end`, textLength: sql<number>`length(coalesce(${pages.text}, ''))` }).from(pages).where(eq(pages.investigationId, latest.id)) : [];
   const foundBy = await db
     .select({ searchId: searches.id, name: searches.name, rank: searchResults.rank, wasNew: searchResults.wasNew, createdAt: searches.createdAt, providers: searches.providers })
     .from(searchResults)
     .innerJoin(searches, eq(searchResults.searchId, searches.id))
     .where(and(eq(searchResults.businessId, id), eq(searches.workspaceId, ws)))
-    .orderBy(desc(searches.createdAt))
-    .all();
-  const factRows = await db.select().from(facts).where(eq(facts.businessId, id)).all();
-  const opps = await db.select().from(opportunities).where(eq(opportunities.businessId, id)).orderBy(opportunities.rank).all();
-  const drafts = await db.select().from(outreachDrafts).where(eq(outreachDrafts.businessId, id)).orderBy(desc(outreachDrafts.createdAt)).all();
-  const activityCount = (await db.select({ n: sql<number>`count(*)` }).from(activities).where(eq(activities.businessId, id)).get())?.n ?? 0;
-  const observationRows = await db.select().from(observations).where(eq(observations.businessId, id)).orderBy(observations.ref).all();
-  const inbound = await db.select().from(inboundEmails).where(eq(inboundEmails.businessId, id)).orderBy(desc(inboundEmails.receivedAt)).all();
+    .orderBy(desc(searches.createdAt));
+  const factRows = await db.select().from(facts).where(eq(facts.businessId, id));
+  const opps = await db.select().from(opportunities).where(eq(opportunities.businessId, id)).orderBy(opportunities.rank);
+  const drafts = await db.select().from(outreachDrafts).where(eq(outreachDrafts.businessId, id)).orderBy(desc(outreachDrafts.createdAt));
+  const activityCount = (await db.select({ n: sql<number>`count(*)` }).from(activities).where(eq(activities.businessId, id)).then(firstRow))?.n ?? 0;
+  const observationRows = await db.select().from(observations).where(eq(observations.businessId, id)).orderBy(observations.ref);
+  const inbound = await db.select().from(inboundEmails).where(eq(inboundEmails.businessId, id)).orderBy(desc(inboundEmails.receivedAt));
   const activeJobs = await db
     .select()
     .from(jobs)
-    .where(and(eq(jobs.workspaceId, ws), inArray(jobs.status, ["queued", "running"]), sql`json_extract(${jobs.payload}, '$.businessId') = ${id}`))
-    .all();
+    .where(and(eq(jobs.workspaceId, ws), inArray(jobs.status, ["queued", "running"]), sql`(${jobs.payload} ->> 'businessId') = ${id}`));
   return { business, sources, prospect, runs, latest, pages: pageRows, facts: factRows, opportunities: opps, observations: observationRows, drafts, inbound, activityCount, activeJobs, foundBy };
 }
 
@@ -347,7 +342,7 @@ export async function pipelineBoard(f: { q?: string; industry?: string; fromIso?
   // The board shows the stages a person works with. "Discovered" and "Researching" can hold hundreds of
   // businesses the system is still handling, so they are counted, not listed.
   const conds = [notInArray(prospects.stage, MACHINE_STAGES), eq(businesses.workspaceId, await workspaceId())];
-  if (f.q) conds.push(or(like(businesses.name, `%${f.q}%`), like(businesses.city, `%${f.q}%`), like(businesses.websiteDomain, `%${f.q}%`))!);
+  if (f.q) conds.push(or(ilike(businesses.name, `%${f.q}%`), ilike(businesses.city, `%${f.q}%`), ilike(businesses.websiteDomain, `%${f.q}%`))!);
   if (f.industry) conds.push(eq(businesses.industry, f.industry));
   if (f.fromIso) conds.push(gte(prospects.updatedAt, f.fromIso));
   if (f.toIso) conds.push(lte(prospects.updatedAt, f.toIso));
@@ -359,8 +354,7 @@ export async function pipelineBoard(f: { q?: string; industry?: string; fromIso?
     .leftJoin(dr, eq(dr.businessId, businesses.id))
     .where(and(...conds))
     // Manual board order first (cards never ordered by hand go after the ordered ones), then priority.
-    .orderBy(asc(sql`coalesce(${prospects.position}, 1000000000)`), desc(sql`coalesce(${businesses.priority}, -1)`))
-    .all();
+    .orderBy(asc(sql`coalesce(${prospects.position}, 1000000000)`), desc(sql`coalesce(${businesses.priority}, -1)`));
   const byStage = Object.fromEntries(PIPELINE_STAGE_KEYS.filter((k) => !MACHINE_STAGES.includes(k)).map((k) => [k, [] as typeof rows]));
   for (const r of rows) (byStage[r.prospect.stage] ?? (byStage[r.prospect.stage] = [])).push(r);
   return byStage;
@@ -381,7 +375,7 @@ export async function navStatus(): Promise<{ counts: { todo: number; businesses:
   // Next actions due by the end of today (overdue ones included), for businesses still in play.
   const now = new Date();
   const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).toISOString();
-  const dueNow = await one(db.select({ n: sql<number>`count(*)` }).from(prospects).where(sql`${prospects.businessId} in ${mine} and ${prospects.nextAction} is not null and ${prospects.nextActionAt} is not null and ${prospects.nextActionAt} < ${endOfToday} and ${prospects.stage} not in ('won', 'lost')`).get());
+  const dueNow = await one(db.select({ n: sql<number>`count(*)` }).from(prospects).where(sql`${prospects.businessId} in ${mine} and ${prospects.nextAction} is not null and ${prospects.nextActionAt} is not null and ${prospects.nextActionAt} < ${endOfToday} and ${prospects.stage} not in ('won', 'lost')`).then(firstRow));
   const [toJudge, emails, replies, settings] = await Promise.all([
     one(
       db
@@ -389,10 +383,10 @@ export async function navStatus(): Promise<{ counts: { todo: number; businesses:
         .from(businesses)
         .leftJoin(prospects, eq(prospects.businessId, businesses.id))
         .where(sql`${businesses.workspaceId} = ${ws} and ${businesses.verdict} in ('needs_review', 'insufficient_evidence') and coalesce(${prospects.stage}, 'discovered') in ('discovered', 'researching')`)
-        .get(),
+        .then(firstRow),
     ),
-    one(db.select({ n: sql<number>`count(*)` }).from(outreachDrafts).where(and(inArray(outreachDrafts.status, ["ready", "needs_review", "failed"]), inArray(outreachDrafts.businessId, mine))).get()),
-    one(db.select({ n: sql<number>`count(*)` }).from(inboundEmails).where(and(eq(inboundEmails.kind, "reply"), isNull(inboundEmails.handledAt), inArray(inboundEmails.businessId, mine))).get()),
+    one(db.select({ n: sql<number>`count(*)` }).from(outreachDrafts).where(and(inArray(outreachDrafts.status, ["ready", "needs_review", "failed"]), inArray(outreachDrafts.businessId, mine))).then(firstRow)),
+    one(db.select({ n: sql<number>`count(*)` }).from(inboundEmails).where(and(eq(inboundEmails.kind, "reply"), isNull(inboundEmails.handledAt), inArray(inboundEmails.businessId, mine))).then(firstRow)),
     getSettings(),
   ]);
   const setup: { label: string; href: string }[] = [];
@@ -414,8 +408,7 @@ export async function machineStageCounts() {
     .from(prospects)
     .innerJoin(businesses, eq(prospects.businessId, businesses.id))
     .where(and(inArray(prospects.stage, MACHINE_STAGES), eq(businesses.workspaceId, await workspaceId())))
-    .groupBy(prospects.stage, businesses.verdict, businesses.status)
-    .all();
+    .groupBy(prospects.stage, businesses.verdict, businesses.status);
   const sum = (pred: (r: (typeof rows)[number]) => boolean) => rows.filter(pred).reduce((n, r) => n + Number(r.n), 0);
   return {
     discovered: sum((r) => r.stage === "discovered"),
@@ -437,12 +430,12 @@ export async function exportBusinessesCsv() {
 /** Recent jobs of the acting workspace for the system page, newest first, with the business/search they belong to. */
 export async function recentJobs(limit = 60) {
   const db = await getDb();
-  const rows = await db.select().from(jobs).where(eq(jobs.workspaceId, await workspaceId())).orderBy(desc(jobs.createdAt)).limit(limit).all();
+  const rows = await db.select().from(jobs).where(eq(jobs.workspaceId, await workspaceId())).orderBy(desc(jobs.createdAt)).limit(limit);
   const bizIds = [...new Set(rows.map((j) => (j.payload as { businessId?: string }).businessId).filter((x): x is string => Boolean(x)))];
   const searchIds = [...new Set(rows.map((j) => (j.payload as { searchId?: string }).searchId).filter((x): x is string => Boolean(x)))];
   const ws = await workspaceId();
-  const bizNames = bizIds.length ? await db.select({ id: businesses.id, name: businesses.name }).from(businesses).where(and(inArray(businesses.id, bizIds), eq(businesses.workspaceId, ws))).all() : [];
-  const searchNames = searchIds.length ? await db.select({ id: searches.id, name: searches.name }).from(searches).where(and(inArray(searches.id, searchIds), eq(searches.workspaceId, ws))).all() : [];
+  const bizNames = bizIds.length ? await db.select({ id: businesses.id, name: businesses.name }).from(businesses).where(and(inArray(businesses.id, bizIds), eq(businesses.workspaceId, ws))) : [];
+  const searchNames = searchIds.length ? await db.select({ id: searches.id, name: searches.name }).from(searches).where(and(inArray(searches.id, searchIds), eq(searches.workspaceId, ws))) : [];
   const nameOf = new Map<string, { href: string; label: string }>();
   for (const b of bizNames) nameOf.set(b.id, { href: `/businesses/${b.id}`, label: b.name });
   for (const s of searchNames) nameOf.set(s.id, { href: `/searches/${s.id}`, label: s.name });
@@ -455,7 +448,7 @@ export async function recentJobs(limit = 60) {
 /** How each discovery source behaved over the last searches: runs, failures, average time, last error. */
 export async function sourceHealth(limit = 40) {
   const db = await getDb();
-  const rows = await db.select({ stats: searches.stats, createdAt: searches.createdAt }).from(searches).where(and(sql`${searches.stats} is not null`, eq(searches.workspaceId, await workspaceId()))).orderBy(desc(searches.createdAt)).limit(limit).all();
+  const rows = await db.select({ stats: searches.stats, createdAt: searches.createdAt }).from(searches).where(and(sql`${searches.stats} is not null`, eq(searches.workspaceId, await workspaceId()))).orderBy(desc(searches.createdAt)).limit(limit);
   const acc = new Map<string, { runs: number; failures: number; totalMs: number; timed: number; found: number; lastError: string | null; lastAt: string | null }>();
   for (const r of rows) {
     for (const [key, pr] of Object.entries(r.stats?.providerResults ?? {})) {
@@ -503,8 +496,8 @@ export async function getSearchCandidates(searchId: string, f: CandidateFilters 
   // Candidates carry no workspace of their own: they are read through their search, and a search of another workspace has none.
   const ofSearch = inArray(searchCandidates.searchId, db.select({ id: searches.id }).from(searches).where(and(eq(searches.id, searchId), eq(searches.workspaceId, ws))));
   const conds = [ofSearch];
-  if (f.q) conds.push(or(like(searchCandidates.name, `%${f.q}%`), like(searchCandidates.city, `%${f.q}%`), like(searchCandidates.websiteDomain, `%${f.q}%`), like(searchCandidates.street, `%${f.q}%`), like(searchCandidates.category, `%${f.q}%`))!);
-  if (f.source) conds.push(like(searchCandidates.sources, `%"provider":"${f.source.replace(/[^a-z_]/g, "")}"%`));
+  if (f.q) conds.push(or(ilike(searchCandidates.name, `%${f.q}%`), ilike(searchCandidates.city, `%${f.q}%`), ilike(searchCandidates.websiteDomain, `%${f.q}%`), ilike(searchCandidates.street, `%${f.q}%`), ilike(searchCandidates.category, `%${f.q}%`))!);
+  if (f.source) conds.push(sql`${searchCandidates.sources} @> ${JSON.stringify([{ provider: f.source.replace(/[^a-z_]/g, "") }])}::jsonb`);
   if (f.website === "yes") conds.push(isNotNull(searchCandidates.website));
   if (f.website === "no") conds.push(isNull(searchCandidates.website));
   if (f.phone === "yes") conds.push(isNotNull(searchCandidates.phone));
@@ -525,10 +518,9 @@ export async function getSearchCandidates(searchId: string, f: CandidateFilters 
     .where(where)
     .orderBy(dir(order), searchCandidates.rank)
     .limit(pageSize)
-    .offset((page - 1) * pageSize)
-    .all();
-  const totalRow = await db.select({ n: sql<number>`count(*)` }).from(searchCandidates).where(where).get();
-  const all = await db.select({ sources: searchCandidates.sources, website: searchCandidates.website, phone: searchCandidates.phone, businessId: searchCandidates.businessId, possibleDuplicateOf: searchCandidates.possibleDuplicateOf }).from(searchCandidates).where(ofSearch).all();
+    .offset((page - 1) * pageSize);
+  const totalRow = await db.select({ n: sql<number>`count(*)` }).from(searchCandidates).where(where).then(firstRow);
+  const all = await db.select({ sources: searchCandidates.sources, website: searchCandidates.website, phone: searchCandidates.phone, businessId: searchCandidates.businessId, possibleDuplicateOf: searchCandidates.possibleDuplicateOf }).from(searchCandidates).where(ofSearch);
   const bySource: Record<string, number> = {};
   for (const r of all) for (const s of new Set(r.sources.map((x) => x.provider))) bySource[s] = (bySource[s] ?? 0) + 1;
   const counts = { total: all.length, saved: all.filter((r) => r.businessId).length, withWebsite: all.filter((r) => r.website).length, withPhone: all.filter((r) => r.phone).length, possibleDuplicates: all.filter((r) => r.possibleDuplicateOf).length, bySource };
@@ -539,10 +531,10 @@ export async function getSearchCandidates(searchId: string, f: CandidateFilters 
 export async function getSearchOverview(id: string) {
   const db = await getDb();
   const ws = await workspaceId();
-  const search = await db.select().from(searches).where(and(eq(searches.id, id), eq(searches.workspaceId, ws))).get();
+  const search = await db.select().from(searches).where(and(eq(searches.id, id), eq(searches.workspaceId, ws))).then(firstRow);
   if (!search) return null;
-  const job = (await db.select().from(jobs).where(and(eq(jobs.type, "discover_search"), sql`json_extract(${jobs.payload}, '$.searchId') = ${id}`)).orderBy(desc(jobs.createdAt)).limit(1).get()) ?? null;
-  const saved = await db.select({ status: businesses.status, verdict: businesses.verdict, kind: businesses.kind }).from(searchResults).innerJoin(businesses, eq(searchResults.businessId, businesses.id)).where(and(eq(searchResults.searchId, id), eq(businesses.workspaceId, ws))).all();
+  const job = (await db.select().from(jobs).where(and(eq(jobs.type, "discover_search"), sql`(${jobs.payload} ->> 'searchId') = ${id}`)).orderBy(desc(jobs.createdAt)).limit(1).then(firstRow)) ?? null;
+  const saved = await db.select({ status: businesses.status, verdict: businesses.verdict, kind: businesses.kind }).from(searchResults).innerJoin(businesses, eq(searchResults.businessId, businesses.id)).where(and(eq(searchResults.searchId, id), eq(businesses.workspaceId, ws)));
   const businessStats = {
     saved: saved.length,
     investigated: saved.filter((b) => b.status === "profiled").length,
@@ -560,8 +552,8 @@ export async function boardTotals(): Promise<{ onBoard: number; openReplies: Rec
   const db = await getDb();
   const mine = businessIdsOf(db, await workspaceId());
   const [total, replies] = await Promise.all([
-    db.select({ n: sql<number>`count(*)` }).from(prospects).where(and(notInArray(prospects.stage, MACHINE_STAGES), inArray(prospects.businessId, mine))).get(),
-    db.select({ businessId: inboundEmails.businessId, n: sql<number>`count(*)` }).from(inboundEmails).where(and(eq(inboundEmails.kind, "reply"), isNull(inboundEmails.handledAt), inArray(inboundEmails.businessId, mine))).groupBy(inboundEmails.businessId).all(),
+    db.select({ n: sql<number>`count(*)` }).from(prospects).where(and(notInArray(prospects.stage, MACHINE_STAGES), inArray(prospects.businessId, mine))).then(firstRow),
+    db.select({ businessId: inboundEmails.businessId, n: sql<number>`count(*)` }).from(inboundEmails).where(and(eq(inboundEmails.kind, "reply"), isNull(inboundEmails.handledAt), inArray(inboundEmails.businessId, mine))).groupBy(inboundEmails.businessId),
   ]);
   return { onBoard: Number(total?.n ?? 0), openReplies: Object.fromEntries(replies.filter((r) => r.businessId).map((r) => [r.businessId as string, Number(r.n)])) };
 }
@@ -582,7 +574,7 @@ export type HistoryKind = (typeof HISTORY_KINDS)[number]["key"];
  */
 export async function pipelineHistory({ fromIso, toIso, kind = "all", q, page = 1, pageSize = 40 }: { fromIso?: string | null; toIso?: string | null; kind?: HistoryKind; q?: string; page?: number; pageSize?: number }) {
   const db = await getDb();
-  const period = [eq(businesses.workspaceId, await workspaceId()), fromIso ? gte(activities.createdAt, fromIso) : undefined, toIso ? lte(activities.createdAt, toIso) : undefined, q ? or(like(businesses.name, `%${q}%`), like(businesses.city, `%${q}%`), like(businesses.websiteDomain, `%${q}%`)) : undefined];
+  const period = [eq(businesses.workspaceId, await workspaceId()), fromIso ? gte(activities.createdAt, fromIso) : undefined, toIso ? lte(activities.createdAt, toIso) : undefined, q ? or(ilike(businesses.name, `%${q}%`), ilike(businesses.city, `%${q}%`), ilike(businesses.websiteDomain, `%${q}%`)) : undefined];
   const types = HISTORY_KINDS.find((k) => k.key === kind)?.types ?? [];
   const where = and(...period, types.length ? inArray(activities.type, types) : undefined);
   const [rows, total, byType] = await Promise.all([
@@ -593,10 +585,9 @@ export async function pipelineHistory({ fromIso, toIso, kind = "all", q, page = 
       .where(where)
       .orderBy(desc(activities.createdAt), desc(activities.id))
       .limit(pageSize)
-      .offset((page - 1) * pageSize)
-      .all(),
-    db.select({ n: sql<number>`count(*)` }).from(activities).innerJoin(businesses, eq(activities.businessId, businesses.id)).where(where).get(),
-    db.select({ type: activities.type, n: sql<number>`count(*)` }).from(activities).innerJoin(businesses, eq(activities.businessId, businesses.id)).where(and(...period)).groupBy(activities.type).all(),
+      .offset((page - 1) * pageSize),
+    db.select({ n: sql<number>`count(*)` }).from(activities).innerJoin(businesses, eq(activities.businessId, businesses.id)).where(where).then(firstRow),
+    db.select({ type: activities.type, n: sql<number>`count(*)` }).from(activities).innerJoin(businesses, eq(activities.businessId, businesses.id)).where(and(...period)).groupBy(activities.type),
   ]);
   const perType = Object.fromEntries(byType.map((r) => [r.type, Number(r.n)])) as Record<string, number>;
   const counts = Object.fromEntries(HISTORY_KINDS.map((k) => [k.key, k.types.length ? k.types.reduce((n, t) => n + (perType[t] ?? 0), 0) : Object.values(perType).reduce((a, b) => a + b, 0)])) as Record<HistoryKind, number>;
@@ -610,7 +601,7 @@ export async function pipelineHistory({ fromIso, toIso, kind = "all", q, page = 
 export async function recentStageChanges({ limit = 20, offset = 0 }: { limit?: number; offset?: number } = {}) {
   const db = await getDb();
   const ws = await workspaceId();
-  const total = (await db.select({ n: sql<number>`count(*)` }).from(activities).where(and(eq(activities.type, "stage_change"), inArray(activities.businessId, businessIdsOf(db, ws)))).get())?.n ?? 0;
+  const total = (await db.select({ n: sql<number>`count(*)` }).from(activities).where(and(eq(activities.type, "stage_change"), inArray(activities.businessId, businessIdsOf(db, ws)))).then(firstRow))?.n ?? 0;
   const rows = await db
     .select({ id: activities.id, businessId: activities.businessId, name: businesses.name, content: activities.content, metadata: activities.metadata, createdAt: activities.createdAt })
     .from(activities)
@@ -618,8 +609,7 @@ export async function recentStageChanges({ limit = 20, offset = 0 }: { limit?: n
     .where(and(eq(activities.type, "stage_change"), eq(businesses.workspaceId, ws)))
     .orderBy(desc(activities.createdAt), desc(activities.id))
     .limit(limit)
-    .offset(offset)
-    .all();
+    .offset(offset);
   const items = rows.map((r) => {
     const m = (r.metadata ?? {}) as { from?: string; to?: string; automatic?: boolean };
     const reason = r.content.replace(/^Stage (?:changed|set) to \w+:?\s*/, "");
@@ -634,9 +624,9 @@ export async function businessActivities(id: string, { types, page, pageSize }: 
   const ofBusiness = and(eq(activities.businessId, id), inArray(activities.businessId, businessIdsOf(db, await workspaceId())));
   const where = types?.length ? and(ofBusiness, inArray(activities.type, types)) : ofBusiness;
   const [items, total, byType] = await Promise.all([
-    db.select().from(activities).where(where).orderBy(desc(activities.createdAt), desc(activities.id)).limit(pageSize).offset((page - 1) * pageSize).all(),
-    db.select({ n: sql<number>`count(*)` }).from(activities).where(where).get().then((r) => r?.n ?? 0),
-    db.select({ type: activities.type, n: sql<number>`count(*)` }).from(activities).where(ofBusiness).groupBy(activities.type).all(),
+    db.select().from(activities).where(where).orderBy(desc(activities.createdAt), desc(activities.id)).limit(pageSize).offset((page - 1) * pageSize),
+    db.select({ n: sql<number>`count(*)` }).from(activities).where(where).then(firstRow).then((r) => r?.n ?? 0),
+    db.select({ type: activities.type, n: sql<number>`count(*)` }).from(activities).where(ofBusiness).groupBy(activities.type),
   ]);
   return { items, total, countsByType: Object.fromEntries(byType.map((r) => [r.type, r.n])) as Record<string, number> };
 }

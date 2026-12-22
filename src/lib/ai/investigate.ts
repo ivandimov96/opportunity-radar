@@ -15,6 +15,7 @@ import { callStructured } from "./client";
 import type { SellerProfile } from "@/lib/seller";
 import { investigateSystem } from "./prompts";
 import { InvestigationSchema, type Investigation, type ObservationKind, type OpportunityOutput } from "./schemas";
+import { locateQuote } from "@/lib/research/evidence";
 
 export interface PageForModel {
   url: string;
@@ -25,14 +26,9 @@ export interface PageForModel {
 
 const norm = (s: string) => s.toLowerCase().replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/\s+/g, " ").trim();
 
-/** Exported for tests: is `quote` (normalized) contained in `text` (normalized)? Tolerates trimmed ends. */
+/** Whether a quote is on a page word for word (white space and typographic marks aside): see src/lib/research/evidence.ts. */
 export function quoteAppearsIn(quote: string, text: string): boolean {
-  const q = norm(quote);
-  const t = norm(text);
-  if (!q || q.length < 6) return false;
-  if (t.includes(q)) return true;
-  if (q.length > 60) return t.includes(q.slice(10, q.length - 10));
-  return false;
+  return locateQuote(quote, text) !== null;
 }
 
 const MAX_CHARS_PER_PAGE = 9_000;
@@ -51,6 +47,8 @@ export interface InvestigationContext {
   /** What the listing says about activity and size (rating, review count), when known. */
   listing?: string | null;
   /** Fixed rule patterns that fired on the detected facts: candidates for the model to weigh, not conclusions. */
+  /** What the operator asked the research to look for, from the search that found the business. */
+  focus?: string | null;
   patterns?: { category: string; title: string; keys: string[] }[];
   /** Who the research is for. Without one, the built-in software consultancy. */
   seller?: SellerProfile;
@@ -68,7 +66,7 @@ export function buildInvestigationInput(business: { name: string; city?: string 
   const det = detected.map((d) => `- ${d.key}: ${d.status}${d.value ? ` = ${d.value}` : ""}${d.evidenceQuote ? ` (${d.evidenceQuote})` : ""}`).join("\n");
   const patterns = (ctx.patterns ?? []).map((p) => `- [${p.category}] ${p.title} (rests on: ${p.keys.join(", ") || "nothing"})`).join("\n");
   return `Business: ${business.name}${business.category ? ` (${business.category})` : ""}
-Location: ${[business.city, business.region].filter(Boolean).join(", ") || "unknown"}${ctx.listing ? `\nListing: ${ctx.listing}` : ""}
+Location: ${[business.city, business.region].filter(Boolean).join(", ") || "unknown"}${ctx.listing ? `\nListing: ${ctx.listing}` : ""}${ctx.focus?.trim() ? `\nWhat the seller asked to look for in the businesses of this search, in the seller's own words: ${ctx.focus.trim().slice(0, 300)}` : ""}
 
 Already detected from page resources (treat as given):
 ${det || "(none)"}
@@ -87,8 +85,12 @@ export interface ValidatedFact {
   key: FactKey;
   status: "verified" | "not_found";
   value: string | null;
+  /** The page's own words (the slice of its text), not the model's copy of them. */
   evidenceQuote: string | null;
   sourceUrl: string | null;
+  /** Where the quote sits in the cited page's text (src/lib/research/evidence.ts); absent for a detected fact. */
+  quoteStart?: number;
+  quoteEnd?: number;
 }
 
 export interface ValidatedObservation {
@@ -97,6 +99,8 @@ export interface ValidatedObservation {
   statement: string;
   evidenceQuote: string;
   sourceUrl: string;
+  quoteStart?: number;
+  quoteEnd?: number;
 }
 
 export interface InvestigationOutcome {
@@ -155,7 +159,10 @@ export function validateInvestigation(data: Investigation, pages: PageForModel[]
       rejected.push({ key, reason: `source_url not among fetched pages (${f.source_url})` });
       continue;
     }
-    if (!quoteAppearsIn(f.evidence_quote, page.text)) {
+    // The quote must be on the cited page, word for word (white space and typographic marks aside). What is kept
+    // is the page's own slice, with its place.
+    const at = locateQuote(f.evidence_quote, page.text);
+    if (!at) {
       rejected.push({ key, reason: "evidence quote not found verbatim in the cited page" });
       continue;
     }
@@ -168,7 +175,7 @@ export function validateInvestigation(data: Investigation, pages: PageForModel[]
         warnings.push(`${key}: value "${value}" is not one of the allowed options; kept as free text`);
       }
     }
-    facts.set(key, { key, status: "verified", value: value || null, evidenceQuote: f.evidence_quote.trim().slice(0, 400), sourceUrl: page.url });
+    facts.set(key, { key, status: "verified", value: value || null, evidenceQuote: at.quote, sourceUrl: page.url, quoteStart: at.start, quoteEnd: at.end });
   }
 
   // Observations: same rule as facts. No verbatim quote on the cited page, no observation.
@@ -186,14 +193,15 @@ export function validateInvestigation(data: Investigation, pages: PageForModel[]
       rejected.push({ key: label, reason: `source_url not among fetched pages (${o.source_url})` });
       continue;
     }
-    if (!quoteAppearsIn(o.evidence_quote, page.text)) {
+    const at = locateQuote(o.evidence_quote, page.text);
+    if (!at) {
       rejected.push({ key: label, reason: "evidence quote not found verbatim in the cited page" });
       continue;
     }
     if (!o.statement.trim()) continue;
     if (observations.length >= MAX_OBSERVATIONS) break;
     refs.add(ref);
-    observations.push({ ref, kind: o.kind, statement: o.statement.trim().slice(0, 300), evidenceQuote: o.evidence_quote.trim().slice(0, 400), sourceUrl: page.url });
+    observations.push({ ref, kind: o.kind, statement: o.statement.trim().slice(0, 300), evidenceQuote: at.quote, sourceUrl: page.url, quoteStart: at.start, quoteEnd: at.end });
   }
 
   const known = new Set<string>([...facts.keys(), ...refs]);

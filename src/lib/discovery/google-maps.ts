@@ -16,6 +16,8 @@
  *  - Listings are Google's data served by Serper; every candidate carries the
  *    place id, the Google Maps URL and the raw listing for provenance.
  */
+import { BudgetExceededError, markUnresolved, release, reserve, settle } from "@/lib/spend/ledger";
+import { newId } from "@/lib/ids";
 import { pagesForResults } from "@/lib/search-cost";
 import { getConfig } from "@/lib/config";
 import { getPlaybook, selectorsFor } from "@/lib/industries";
@@ -165,6 +167,10 @@ export interface MapsPageFetch {
   fetchedAt: string;
 }
 
+/** The most one page of results has been seen to cost, and which price list that is. */
+export const SERPER_PAGE_MAX_CREDITS = 3;
+export const SERPER_PRICING_VERSION = "serper-2026-10";
+
 /** One page, from the cache when fresh; otherwise a metered Serper call (budget checked first). */
 export async function fetchMapsPage(params: { q: string; ll: string; gl: string; hl: string; page: number }, signal?: AbortSignal): Promise<MapsPageFetch> {
   const cfg = getConfig();
@@ -172,13 +178,28 @@ export async function fetchMapsPage(params: { q: string; ll: string; gl: string;
   const hit = await cacheGet<SerperMapsPage>(key, cfg.SERPER_CACHE_DAYS);
   if (hit) return { page: hit.value, cached: true, fetchedAt: hit.fetchedAt };
   if (!cfg.SERPER_API_KEY) throw new ProviderError("SERPER_API_KEY is not set", "google_maps");
-  const used = await usageTotal("serper");
-  if (used >= cfg.SERPER_CREDIT_BUDGET) {
-    throw new ProviderError(`Serper credit budget reached (${used}/${cfg.SERPER_CREDIT_BUDGET} credits used); raise SERPER_CREDIT_BUDGET only after buying credits`, "google_maps");
+  // Before the call: the most one page can cost is set aside against the credits (they do not renew). Two
+  // searches racing for the last credits cannot both get them (src/lib/spend/ledger.ts).
+  let reservation: string;
+  try {
+    reservation = await reserve({ kind: "search", unit: "credits", key: `serper:${key}:${newId()}`, amount: SERPER_PAGE_MAX_CREDITS, limit: cfg.SERPER_CREDIT_BUDGET, period: null, provider: "serper", pricingVersion: SERPER_PRICING_VERSION });
+  } catch (err) {
+    if (err instanceof BudgetExceededError) throw new ProviderError(`Serper credit budget reached (${err.used}/${cfg.SERPER_CREDIT_BUDGET} credits used or set aside); raise SERPER_CREDIT_BUDGET only after buying credits`, "google_maps");
+    throw err;
   }
   const body: Record<string, unknown> = { q: params.q, ll: params.ll, gl: params.gl, hl: params.hl };
   if (params.page > 1) body.page = params.page;
-  const res = await (serperFetch ?? fetch)(SERPER_MAPS_URL, { method: "POST", headers: { "X-API-KEY": cfg.SERPER_API_KEY, "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify(body), signal: signal ?? AbortSignal.timeout(60_000) });
+  let res: Response;
+  try {
+    res = await (serperFetch ?? fetch)(SERPER_MAPS_URL, { method: "POST", headers: { "X-API-KEY": cfg.SERPER_API_KEY, "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify(body), signal: signal ?? AbortSignal.timeout(60_000) });
+  } catch (err) {
+    // No answer at all: the request may have been counted by Serper or not. The credits stay set aside.
+    await markUnresolved(reservation, `No answer from Serper: ${err instanceof Error ? err.message : String(err)}`).catch(() => {});
+    throw err;
+  }
+  // An answer that is a refusal charged nothing; a server error after the request went out is not known.
+  if (res.status >= 400 && res.status < 500) await release(reservation, `Serper HTTP ${res.status}`).catch(() => {});
+  else if (!res.ok) await markUnresolved(reservation, `Serper HTTP ${res.status}`).catch(() => {});
   const text = await res.text();
   let page: SerperMapsPage;
   try {
@@ -191,7 +212,9 @@ export async function fetchMapsPage(params: { q: string; ll: string; gl: string;
   if (!res.ok) throw new ProviderError(`Serper HTTP ${res.status}${page.message ? `: ${page.message}` : ""}`, "google_maps", res.status >= 500);
   // An empty `places` list is Google's answer for the area, not a failure; Serper still charges the credit.
   const fetchedAt = new Date().toISOString();
-  await recordUsage("serper", Math.max(1, Number(page.credits) || 1));
+  const credits = Math.max(1, Number(page.credits) || 1);
+  await settle(reservation, credits);
+  await recordUsage("serper", credits);
   const stored: SerperMapsPage = { ll: page.ll, places: page.places ?? [] };
   await cachePut(key, "serper", stored);
   return { page: stored, cached: false, fetchedAt };

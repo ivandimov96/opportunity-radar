@@ -6,56 +6,70 @@
  * The answer comes from, in this order:
  *  1. `runInWorkspace`: a job carries the workspace it was queued in, and the
  *     worker runs its handler inside it (there is no signed-in user there);
- *  2. the signed-in user of the current request (pages, actions, API routes);
- *  3. the first workspace.
+ *  2. the signed-in user of the current request (pages, actions, API routes).
  *
- * The fallback (3) exists because some code runs with neither: the command
- * line scripts, the tests, the scheduler, and everything that was written
- * before accounts and whose data lives in the first workspace. It keeps them
- * working while the tables are scoped one slice at a time, and it goes away
- * when the last slice lands: from then on code without a workspace is an error.
+ * There is no third answer. Code that runs with neither (a script, a task of the
+ * worker) names its workspace with `runInWorkspace`; code that does not is
+ * refused: `workspaceId()` throws, and a statement sent anyway reaches the
+ * database with no workspace, where it reads nothing and writes nothing.
  */
-import { AsyncLocalStorage } from "node:async_hooks";
-import { cache } from "react";
 import { and, eq, inArray } from "drizzle-orm";
-import { unstable_rethrow } from "next/navigation";
-import { getDb } from "@/db/client";
-import { FIRST_WORKSPACE_ID, businesses, outreachDrafts, searches } from "@/db/schema";
+import { getDb, firstRow } from "@/db/client";
+import { runAsSystem, scopeStore, setWorkspaceResolver } from "@/db/scope";
+import { businesses, outreachDrafts, searches, workspaces } from "@/db/schema";
 
-const g = globalThis as unknown as { __radarWorkspace?: AsyncLocalStorage<string> };
-// One store per process, also across dev-mode module reloads (the worker and the pages must share it).
-const store = (g.__radarWorkspace ??= new AsyncLocalStorage<string>());
-
-/** Runs `fn` (and everything it awaits) as the given workspace. */
+/** Runs `fn` (and everything it awaits) as the given workspace: the database is told the same (src/db/scope.ts). */
 export function runInWorkspace<T>(workspaceId: string, fn: () => Promise<T>): Promise<T> {
-  return store.run(workspaceId, fn);
+  // Awaited inside: a query builder is a lazy thenable, and one returned unawaited would only run after the scope is left.
+  return scopeStore.run({ workspaceId }, async () => await fn());
 }
+export { runAsSystem };
 
 /**
- * The signed-in user's workspace, looked up once per page render (React's
- * `cache`; in actions and API routes, where there is no render to tie it to,
- * it is simply looked up again). Outside a request there are no cookies to
- * read and the lookup throws: that is "no user", not an error.
+ * The workspace of the request being answered, when the code runs in the web application: the signed-in
+ * user's. The web application says how to find it (src/lib/request-workspace.ts); the worker, the scripts and
+ * the tests that name their workspace never ask. Kept as a hook so that nothing of the web framework is loaded
+ * by the worker.
  */
-const signedInWorkspace = cache(async (): Promise<string | null> => {
-  try {
-    const { currentUser } = await import("@/lib/auth");
-    return (await currentUser())?.workspaceId ?? null;
-  } catch (err) {
-    unstable_rethrow(err); // the framework's own signals (a redirect, a page that must render per request) pass through
-    return null;
+const g = globalThis as unknown as { __radarRequestWorkspace?: () => Promise<string | null> };
+export function setRequestWorkspace(fn: () => Promise<string | null>) {
+  g.__radarRequestWorkspace = fn;
+}
+const requestWorkspace = async (): Promise<string | null> => (g.__radarRequestWorkspace ? g.__radarRequestWorkspace() : null);
+
+/** Thrown when code asks whose data it may touch and nobody said: not signed in, and no workspace named. */
+export class NoWorkspaceError extends Error {
+  constructor() {
+    super("No workspace: nobody is signed in and the code named none (runInWorkspace).");
+    this.name = "NoWorkspaceError";
   }
-});
+}
 
 export async function workspaceId(): Promise<string> {
-  return store.getStore() ?? (await signedInWorkspace()) ?? FIRST_WORKSPACE_ID;
+  const id = scopeStore.getStore()?.workspaceId ?? (await requestWorkspace());
+  if (!id) throw new NoWorkspaceError();
+  return id;
+}
+// Statements sent by code that named no workspace act for the signed-in user's. With nobody signed in they
+// carry none, and the database shows them nothing.
+setWorkspaceResolver(requestWorkspace);
+
+/**
+ * The id of every workspace, for the product's own round over them (the scheduler). The list is read in
+ * the system scope: a workspace sees only its own row. What is then done for each is done as that workspace.
+ */
+export async function allWorkspaceIds(): Promise<string[]> {
+  return runAsSystem(async () => {
+    const db = await getDb();
+    return (await db.select({ id: workspaces.id }).from(workspaces)).map((w) => w.id);
+  });
 }
 
 /** Whether a business exists in the acting workspace. A business of another workspace is "not found". */
 export async function businessInWorkspace(businessId: string): Promise<boolean> {
   if (!businessId) return false;
   const db = await getDb();
-  return Boolean(await db.select({ id: businesses.id }).from(businesses).where(and(eq(businesses.id, businessId), eq(businesses.workspaceId, await workspaceId()))).get());
+  return Boolean(await db.select({ id: businesses.id }).from(businesses).where(and(eq(businesses.id, businessId), eq(businesses.workspaceId, await workspaceId()))).then(firstRow));
 }
 
 /** For actions and jobs that take a business id and then write: refuses an id that is not in the acting workspace. */
@@ -66,7 +80,7 @@ export async function assertBusinessInWorkspace(businessId: string): Promise<voi
 export async function searchInWorkspace(searchId: string): Promise<boolean> {
   if (!searchId) return false;
   const db = await getDb();
-  return Boolean(await db.select({ id: searches.id }).from(searches).where(and(eq(searches.id, searchId), eq(searches.workspaceId, await workspaceId()))).get());
+  return Boolean(await db.select({ id: searches.id }).from(searches).where(and(eq(searches.id, searchId), eq(searches.workspaceId, await workspaceId()))).then(firstRow));
 }
 
 /**
@@ -82,5 +96,5 @@ export function businessIdsOf(db: Awaited<ReturnType<typeof getDb>>, ws: string)
 export async function draftInWorkspace(draftId: string) {
   if (!draftId) return null;
   const db = await getDb();
-  return (await db.select().from(outreachDrafts).where(and(eq(outreachDrafts.id, draftId), inArray(outreachDrafts.businessId, businessIdsOf(db, await workspaceId())))).get()) ?? null;
+  return (await db.select().from(outreachDrafts).where(and(eq(outreachDrafts.id, draftId), inArray(outreachDrafts.businessId, businessIdsOf(db, await workspaceId())))).then(firstRow)) ?? null;
 }

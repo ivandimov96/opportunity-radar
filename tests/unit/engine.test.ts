@@ -4,6 +4,7 @@
  * refused, partial failure, cached state, persistence of candidates, saving
  * (automatic and on request) and the "already saved" match.
  */
+import { firstRow } from "@/db/client";
 import { beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { businesses, businessSources, searchCandidates, searchResults, searches } from "@/db/schema";
@@ -70,8 +71,8 @@ describe("engine run", () => {
   });
   const mkSearch = async (over: Partial<typeof searches.$inferInsert> = {}) => {
     const id = newId();
-    await db.insert(searches).values({ id, name: "t", industry: "auto_repair", country: "US", region: "TX", city: "Austin", maxResults: 10, providers: ["overture", "osm"], requireWebsite: false, autoInvestigate: false, filters: { segments: [], areaMode: "radius", radiusKm: 5, requirePhone: false, excludeChains: true, skipKnown: false, minLeadScore: 50, autoInvestigateLimit: null, centerLat: 30.27, centerLon: -97.74 }, ...over }).run();
-    return (await db.select().from(searches).where(eq(searches.id, id)).get())!;
+    await db.insert(searches).values({ id, name: "t", industry: "auto_repair", country: "US", region: "TX", city: "Austin", maxResults: 10, providers: ["overture", "osm"], requireWebsite: false, autoInvestigate: false, filters: { segments: [], areaMode: "radius", radiusKm: 5, requirePhone: false, excludeChains: true, skipKnown: false, minLeadScore: 50, autoInvestigateLimit: null, centerLat: 30.27, centerLon: -97.74 }, ...over });
+    return (await db.select().from(searches).where(eq(searches.id, id)).then(firstRow))!;
   };
 
   it("runs both sources, merges overlaps, stores candidates with provenance and saves them", async () => {
@@ -91,21 +92,21 @@ describe("engine run", () => {
     expect(run.stats.cached).toBe("some");
     expect(run.stats.releases).toEqual({ overture: "r1", osm: "r1" });
     expect(run.stats.area).toMatch(/5 km around Austin/);
-    const cands = await db.select().from(searchCandidates).where(eq(searchCandidates.searchId, s.id)).all();
+    const cands = await db.select().from(searchCandidates).where(eq(searchCandidates.searchId, s.id));
     expect(cands.map((c) => c.name)).toEqual(["Colvin Automotive", "Mike's Mechanic"]); // lead score order
     expect(cands[0].sources.map((x) => x.provider)).toEqual(["overture", "osm"]);
     expect(cands[0].mergeRule).toBe("domain");
     expect(cands[0].completeness).toBeGreaterThan(cands[1].completeness);
     expect(cands.every((c) => c.businessId)).toBe(true); // auto-saved
     expect(run.stats.saved).toBe(2);
-    expect(await db.select().from(searchResults).where(eq(searchResults.searchId, s.id)).all()).toHaveLength(2);
-    const srcs = await db.select().from(businessSources).where(eq(businessSources.businessId, cands[0].businessId!)).all();
+    expect(await db.select().from(searchResults).where(eq(searchResults.searchId, s.id))).toHaveLength(2);
+    const srcs = await db.select().from(businessSources).where(eq(businessSources.businessId, cands[0].businessId!));
     expect(srcs.map((x) => x.provider).sort()).toEqual(["osm", "overture"]); // both source records kept on the saved business
     // A repeat run lists the same businesses as already saved and merges instead of duplicating.
     const again = await runDiscovery(db, s, { providers: { overture: fakeProvider("overture", () => result("overture", [ov({ providerId: "a", name: "Colvin Automotive", website: "https://colvinautomotive.com" })])), osm: fakeProvider("osm", () => result("osm", [])) } });
     expect(again.stats.created).toBe(0);
     expect(again.stats.merged).toBe(1);
-    expect(await db.select().from(businesses).all()).toHaveLength(2);
+    expect(await db.select().from(businesses)).toHaveLength(2);
   });
 
   it("refuses future providers before any call, records a partial failure, and keeps going", async () => {
@@ -136,7 +137,7 @@ describe("engine run", () => {
     const empty = await runDiscovery(db, s, { providers: { overture: fakeProvider("overture", () => result("overture", [])), osm: fakeProvider("osm", () => result("osm", [])) } });
     expect(empty.stats.total).toBe(0);
     expect(empty.errors).toEqual([]);
-    await db.insert(businesses).values({ id: "known", name: "Known Shop", nameNormalized: "known shop", industry: "auto_repair", website: "https://known.example", websiteDomain: "known.example", phone: "5125550100", firstProvider: "csv" }).run();
+    await db.insert(businesses).values({ id: "known", name: "Known Shop", nameNormalized: "known shop", industry: "auto_repair", website: "https://known.example", websiteDomain: "known.example", phone: "5125550100", firstProvider: "csv" });
     const run = await runDiscovery(db, s, { providers: { overture: fakeProvider("overture", () => result("overture", [ov({ providerId: "a", name: "No Site", phone: "5125550101" }), ov({ providerId: "b", name: "No Phone", website: "https://nophone.example" }), ov({ providerId: "c", name: "Known Shop", website: "https://known.example", phone: "5125550100" }), ov({ providerId: "d", name: "Fresh Shop", website: "https://fresh.example", phone: "5125550102" })])), osm: fakeProvider("osm", () => result("osm", [])) } });
     expect(run.stats.skippedNoWebsite).toBe(1);
     expect(run.stats.skippedNoPhone).toBe(1);
@@ -148,18 +149,18 @@ describe("engine run", () => {
     const s = await mkSearch({ filters: { segments: [], areaMode: "radius", radiusKm: 5, requirePhone: false, excludeChains: true, skipKnown: false, minLeadScore: 50, autoInvestigateLimit: null, centerLat: 30.27, centerLon: -97.74, autoSave: false } });
     const run = await runDiscovery(db, s, { providers: { overture: fakeProvider("overture", () => result("overture", [ov({ providerId: "a", name: "Shop A", website: "https://a.example" }), ov({ providerId: "b", name: "Shop B", website: "https://b.example" })])), osm: fakeProvider("osm", () => result("osm", [])) } });
     expect(run.stats.saved).toBe(0);
-    const cands = await db.select().from(searchCandidates).where(eq(searchCandidates.searchId, s.id)).all();
+    const cands = await db.select().from(searchCandidates).where(eq(searchCandidates.searchId, s.id));
     expect(cands.every((c) => !c.businessId)).toBe(true);
-    expect(await db.select().from(businesses).all()).toHaveLength(0);
+    expect(await db.select().from(businesses)).toHaveLength(0);
     const saved = await saveCandidates(db, s, [cands.find((c) => c.name === "Shop B")!.id]);
     expect(saved.created).toBe(1);
-    const after = await db.select().from(searchCandidates).where(eq(searchCandidates.searchId, s.id)).all();
+    const after = await db.select().from(searchCandidates).where(eq(searchCandidates.searchId, s.id));
     expect(after.find((c) => c.name === "Shop B")?.savedVia).toBe("new");
     expect(after.find((c) => c.name === "Shop A")?.businessId).toBeNull();
-    expect(await db.select().from(businesses).all()).toHaveLength(1);
+    expect(await db.select().from(businesses)).toHaveLength(1);
     const all = await saveCandidates(db, s);
     expect(all.created + all.merged).toBe(2);
-    expect(await db.select().from(businesses).all()).toHaveLength(2);
+    expect(await db.select().from(businesses)).toHaveLength(2);
   });
 
   it("leaves a business the operator removed out of later searches, however it is found again, until it is allowed again", async () => {
@@ -168,32 +169,32 @@ describe("engine run", () => {
     const s = await mkSearch();
     const found = () => ({ providers: { overture: fakeProvider("overture", () => result("overture", [ov({ providerId: "a", name: "Colvin Automotive", website: "https://colvinautomotive.com", phone: "5124443333", city: "Austin" }), ov({ providerId: "b", name: "Keeper Auto", website: "https://keeper.example", city: "Austin" })])), osm: fakeProvider("osm", () => result("osm", [])) } });
     await runDiscovery(db, s, found());
-    const colvin = (await db.select().from(businesses).all()).find((b) => b.name === "Colvin Automotive")!;
+    const colvin = (await db.select().from(businesses)).find((b) => b.name === "Colvin Automotive")!;
 
     expect(await removeBusiness(colvin.id)).toEqual({ ok: true, name: "Colvin Automotive" });
-    expect((await db.select().from(businesses).all()).map((b) => b.name)).toEqual(["Keeper Auto"]);
-    expect(await db.select().from(businessSources).where(eq(businessSources.businessId, colvin.id)).all()).toHaveLength(0); // its records went with it
+    expect((await db.select().from(businesses)).map((b) => b.name)).toEqual(["Keeper Auto"]);
+    expect(await db.select().from(businessSources).where(eq(businessSources.businessId, colvin.id))).toHaveLength(0); // its records went with it
     expect((await listRemoved()).map((r) => [r.name, r.websiteDomain])).toEqual([["Colvin Automotive", "colvinautomotive.com"]]);
 
     // Found again by the same listing: left out and counted.
     const again = await runDiscovery(db, s, found());
     expect(again.stats.skippedRemoved).toBe(1);
-    expect((await db.select().from(businesses).all()).map((b) => b.name)).toEqual(["Keeper Auto"]);
+    expect((await db.select().from(businesses)).map((b) => b.name)).toEqual(["Keeper Auto"]);
     // Found under another listing id and a slightly different name, same website: still left out.
     const other = await runDiscovery(db, s, { providers: { overture: fakeProvider("overture", () => result("overture", [ov({ providerId: "zzz", name: "Colvin Auto Repair", website: "https://www.colvinautomotive.com/contact", city: "Austin" })])), osm: fakeProvider("osm", () => result("osm", [])) } });
     expect(other.stats.skippedRemoved).toBe(1);
-    expect(await db.select().from(businesses).all()).toHaveLength(1);
+    expect(await db.select().from(businesses)).toHaveLength(1);
 
     // A business that was already emailed keeps its record.
-    const keeper = (await db.select().from(businesses).all())[0];
-    await db.insert(outreachDrafts).values({ id: newId(), businessId: keeper.id, step: 0, style: "personal", toEmail: "a@keeper.example", subject: "S", body: "B", claims: [], warnings: [], status: "sent", sentAt: new Date().toISOString() }).run();
+    const keeper = (await db.select().from(businesses))[0];
+    await db.insert(outreachDrafts).values({ id: newId(), businessId: keeper.id, step: 0, style: "personal", toEmail: "a@keeper.example", subject: "S", body: "B", claims: [], warnings: [], status: "sent", sentAt: new Date().toISOString() });
     expect(await removeBusiness(keeper.id)).toMatchObject({ ok: false, error: expect.stringMatching(/already emailed/) });
-    expect(await db.select().from(businesses).all()).toHaveLength(1);
+    expect(await db.select().from(businesses)).toHaveLength(1);
 
     // Allowed again: the next search adds it back as new.
     await allowAgain((await listRemoved())[0].id);
     const back = await runDiscovery(db, s, found());
     expect(back.stats.skippedRemoved ?? 0).toBe(0);
-    expect((await db.select().from(businesses).all()).map((b) => b.name).sort()).toEqual(["Colvin Automotive", "Keeper Auto"]);
+    expect((await db.select().from(businesses)).map((b) => b.name).sort()).toEqual(["Colvin Automotive", "Keeper Auto"]);
   });
 });

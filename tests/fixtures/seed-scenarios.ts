@@ -3,13 +3,13 @@
  * be in, from "just found" to "won". Everything is fictional and every address ends in `.example`,
  * which cannot receive mail. Nothing is fetched, no model is called, nothing is sent.
  *
- *   DATABASE_PATH=./data/dev.db pnpm exec tsx tests/fixtures/seed-scenarios.ts
+ *   pnpm db:seed        (the local development database, radar_dev)
  *
  * Running it again replaces the earlier sample businesses (they all belong to one search,
  * "Sample scenarios"); businesses that came from real searches are not touched.
  */
 import { eq, inArray } from "drizzle-orm";
-import { closeDatabase, getDb } from "@/db/client";
+import { closeDatabase, getDb, firstRow } from "@/db/client";
 import { activities, businesses, businessSources, campaigns, emailEvents, facts, inboundEmails, investigations, observations, opportunities, outreachDrafts, pages, prospects, searches, searchResults } from "@/db/schema";
 import { newId, stableId } from "@/lib/ids";
 import { applyReplyClassification } from "@/lib/jobs/mail-handlers";
@@ -17,6 +17,11 @@ import { addSuppression } from "@/lib/email/suppression";
 import { planFollowUps } from "@/lib/pipeline/follow-up";
 import { ensureProspect } from "@/lib/pipeline/prospects";
 import type { PipelineStage } from "@/lib/pipeline/stages";
+import { actAsWorkspace } from "@/lib/script-workspace";
+import { attachEvidence } from "./evidence";
+
+// A script names the workspace it works on: the product's own unless RADAR_WORKSPACE says another.
+actAsWorkspace();
 
 const SEARCH_ID = stableId("search:sample-scenarios");
 const db = await getDb();
@@ -25,12 +30,12 @@ const ago = (days: number, hours = 0) => new Date(now - days * 86_400_000 - hour
 const slug = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
 
 // ---- start clean: remove the sample businesses of an earlier run (and what hangs off them)
-const old = await db.select({ id: searchResults.businessId }).from(searchResults).where(eq(searchResults.searchId, SEARCH_ID)).all();
-if (old.length) await db.delete(businesses).where(inArray(businesses.id, old.map((o) => o.id))).run();
-await db.delete(searches).where(eq(searches.id, SEARCH_ID)).run();
-await db.insert(searches).values({ id: SEARCH_ID, name: "Sample scenarios", industry: "generic", country: "GB", region: "ENG", city: "Leeds", maxResults: 40, providers: ["csv"], requireWebsite: false, autoInvestigate: false, status: "done", filters: { segments: [], areaMode: "area", radiusKm: 15, requirePhone: false, excludeChains: true, skipKnown: false, minLeadScore: 0, autoInvestigateLimit: null, customCategory: "sign makers", autoSave: true }, stats: { providerResults: { csv: { found: 0 } }, created: 0, merged: 0, skippedNoWebsite: 0, total: 0, attribution: ["Sample data"] } }).run();
-const campaignOpen = (await db.select().from(campaigns).where(eq(campaigns.status, "open")).get())?.id ?? (await db.insert(campaigns).values({ id: newId(), name: "Outreach (samples)", status: "open" }).returning().get()).id;
-const campaignSent = (await db.insert(campaigns).values({ id: newId(), name: "Outreach (samples, sent)", status: "sent", sentAt: ago(9) }).returning().get()).id;
+const old = await db.select({ id: searchResults.businessId }).from(searchResults).where(eq(searchResults.searchId, SEARCH_ID));
+if (old.length) await db.delete(businesses).where(inArray(businesses.id, old.map((o) => o.id)));
+await db.delete(searches).where(eq(searches.id, SEARCH_ID));
+await db.insert(searches).values({ id: SEARCH_ID, name: "Sample scenarios", industry: "generic", country: "GB", region: "ENG", city: "Leeds", maxResults: 40, providers: ["csv"], requireWebsite: false, autoInvestigate: false, status: "done", filters: { segments: [], areaMode: "area", radiusKm: 15, requirePhone: false, excludeChains: true, skipKnown: false, minLeadScore: 0, autoInvestigateLimit: null, customCategory: "sign makers", autoSave: true }, stats: { providerResults: { csv: { found: 0 } }, created: 0, merged: 0, skippedNoWebsite: 0, total: 0, attribution: ["Sample data"] } });
+const campaignOpen = (await db.select().from(campaigns).where(eq(campaigns.status, "open")).then(firstRow))?.id ?? (await db.insert(campaigns).values({ id: newId(), name: "Outreach (samples)", status: "open" }).returning().then(firstRow))!.id;
+const campaignSent = (await db.insert(campaigns).values({ id: newId(), name: "Outreach (samples, sent)", status: "sent", sentAt: ago(9) }).returning().then(firstRow))!.id;
 
 const HOURS = { Monday: "8 AM–5 PM", Tuesday: "8 AM–5 PM", Wednesday: "8 AM–5 PM", Thursday: "8 AM–5 PM", Friday: "8 AM–4 PM", Saturday: "Closed", Sunday: "Closed" };
 const CITIES = ["Leeds", "Bradford", "Wakefield", "Huddersfield", "Harrogate", "York", "Sheffield", "Doncaster", "Halifax", "Barnsley", "Rotherham", "Hull", "Scarborough", "Keighley", "Dewsbury", "Pontefract"];
@@ -60,12 +65,11 @@ async function found(s: Sample) {
   const reasons = [website ? "own website" : "no website yet (finder will try)", "phone", "street address", reviews >= 20 ? `established (${reviews} reviews, ${rating}★)` : "few reviews"];
   await db
     .insert(businesses)
-    .values({ id, name: s.name, nameNormalized: s.name.toLowerCase(), industry: "generic", category: s.kind ?? "Sign shop", firstProvider: "csv", country: "GB", region: "ENG", city, street: `${10 + rank} Sample Road`, postalCode: `LS${rank} 1AA`, phone, website, websiteDomain: website ? domain : null, status: website ? "new" : "no_website", kind: s.chain ? "chain" : "independent", brand: s.chain ? "SignRight UK" : null, rating, reviewCount: reviews, leadScore: s.chain ? 35 : website ? 78 + (rank % 15) : 46, leadReasons: s.chain ? ["chain / franchise", ...reasons] : reasons, createdAt: ago(s.foundDaysAgo ?? 12), updatedAt: ago(s.foundDaysAgo ?? 12) })
-    .run();
-  await db.insert(businessSources).values({ id: newId(), businessId: id, provider: "csv", providerId: `sample-${slug(s.name)}`, searchId: SEARCH_ID, attribution: "Sample data", raw: { type: s.kind ?? "Sign shop", types: [s.kind ?? "Sign shop"], rating, ratingCount: reviews, openingHours: HOURS, address: `${10 + rank} Sample Road, ${city}`, cid: String(900000000000 + rank) } }).run();
-  await db.insert(searchResults).values({ searchId: SEARCH_ID, businessId: id, rank, wasNew: true }).run();
+    .values({ id, name: s.name, nameNormalized: s.name.toLowerCase(), industry: "generic", category: s.kind ?? "Sign shop", firstProvider: "csv", country: "GB", region: "ENG", city, street: `${10 + rank} Sample Road`, postalCode: `LS${rank} 1AA`, phone, website, websiteDomain: website ? domain : null, status: website ? "new" : "no_website", kind: s.chain ? "chain" : "independent", brand: s.chain ? "SignRight UK" : null, rating, reviewCount: reviews, leadScore: s.chain ? 35 : website ? 78 + (rank % 15) : 46, leadReasons: s.chain ? ["chain / franchise", ...reasons] : reasons, createdAt: ago(s.foundDaysAgo ?? 12), updatedAt: ago(s.foundDaysAgo ?? 12) });
+  await db.insert(businessSources).values({ id: newId(), businessId: id, provider: "csv", providerId: `sample-${slug(s.name)}`, searchId: SEARCH_ID, attribution: "Sample data", raw: { type: s.kind ?? "Sign shop", types: [s.kind ?? "Sign shop"], rating, ratingCount: reviews, openingHours: HOURS, address: `${10 + rank} Sample Road, ${city}`, cid: String(900000000000 + rank) } });
+  await db.insert(searchResults).values({ searchId: SEARCH_ID, businessId: id, rank, wasNew: true });
   await ensureProspect(id);
-  await db.insert(activities).values({ id: newId(), businessId: id, type: "system", content: "Sample business: fictional, added for trying the product.", createdAt: ago(s.foundDaysAgo ?? 12) }).run();
+  await db.insert(activities).values({ id: newId(), businessId: id, type: "system", content: "Sample business: fictional, added for trying the product.", createdAt: ago(s.foundDaysAgo ?? 12) });
   return { id, domain, email: `hello@${domain}`, name: s.name, city };
 }
 type B = Awaited<ReturnType<typeof found>>;
@@ -76,10 +80,10 @@ async function researched(b: B, o: { verdict: "qualified" | "needs_review" | "in
   const site = `https://${b.domain}`;
   const at = ago(o.daysAgo ?? 10);
   const hasEmail = o.email !== false && o.verdict !== "no_contact";
-  await db.insert(investigations).values({ id: inv, businessId: b.id, status: "done", startedAt: at, finishedAt: at, durationMs: 7200, pagesFetched: 4, pagesFailed: 0, factsVerified: 8, factsRejected: 0, model: "sample (no model call)", costUsd: 0, creditsUsed: 0, verdict: o.verdict, verdictReason: o.reason, workflows: [{ name: "Quote requests by form and phone", factKeys: ["estimate_policy"] }, { name: "Fitting by their own team", factKeys: ["services"] }], promptVersion: "sample" }).run();
+  await db.insert(investigations).values({ id: inv, businessId: b.id, status: "done", startedAt: at, finishedAt: at, durationMs: 7200, pagesFetched: 4, pagesFailed: 0, factsVerified: 8, factsRejected: 0, model: "sample (no model call)", costUsd: 0, creditsUsed: 0, verdict: o.verdict, verdictReason: o.reason, workflows: [{ name: "Quote requests by form and phone", factKeys: ["estimate_policy"] }, { name: "Fitting by their own team", factKeys: ["services"] }], promptVersion: "sample" });
   for (const [kind, path, text] of [["home", "/", `${b.name} makes shop signs, vehicle graphics and site hoardings in ${b.city}. Registered in England and Wales. Company number 0${1234500 + rank}. ${b.name} Ltd.`], ["services", "/services", "Shop fronts, vehicle wraps, safety signs, hoardings. Request a quote: tell us the sizes and send your artwork."], ["contact", "/contact", hasEmail ? `Email ${b.email} or call us.` : "Call us or use the form."], ["about", "/about", "A family firm since 2004, with our own fitting team."]] as const)
-    await db.insert(pages).values({ id: newId(), investigationId: inv, businessId: b.id, url: `${site}${path}`, kind, statusCode: 200, title: `${b.name} · ${kind}`, text, renderer: "stored", credits: 0, fetchedAt: at }).run();
-  const fact = (key: string, value: string | null, quote: string | null, path: string | null, status: "verified" | "not_found" = "verified") => db.insert(facts).values({ id: newId(), businessId: b.id, investigationId: inv, key, status, value, evidenceQuote: quote, sourceUrl: path ? `${site}${path}` : null, method: "detected" }).run();
+    await db.insert(pages).values({ id: newId(), investigationId: inv, businessId: b.id, url: `${site}${path}`, kind, statusCode: 200, title: `${b.name} · ${kind}`, text, renderer: "stored", credits: 0, fetchedAt: at });
+  const fact = (key: string, value: string | null, quote: string | null, path: string | null, status: "verified" | "not_found" = "verified") => db.insert(facts).values({ id: newId(), businessId: b.id, investigationId: inv, key, status, value, evidenceQuote: quote, sourceUrl: path ? `${site}${path}` : null, method: "detected" });
   await fact("summary", `Sign maker in ${b.city}: shop fronts, vehicle graphics and site hoardings, fitted by their own team.`, "shop signs, vehicle graphics and site hoardings", "/");
   await fact("services", "Shop fronts, vehicle wraps, safety signs, hoardings", "Shop fronts, vehicle wraps, safety signs, hoardings.", "/services");
   await fact("years_in_business", "Since 2004", "A family firm since 2004", "/about");
@@ -89,8 +93,9 @@ async function researched(b: B, o: { verdict: "qualified" | "needs_review" | "in
   if (hasEmail) await fact("email", b.email, b.email, "/contact");
   else await fact("email", null, "Not detected across 4 fetched page(s)", null, "not_found");
   for (const k of ["booking_tool", "customer_updates", "chat_tool"]) await fact(k, null, "Not detected across 4 fetched page(s)", null, "not_found");
-  await db.insert(observations).values({ id: newId(), businessId: b.id, investigationId: inv, ref: "o1", kind: "process", statement: "A quote starts with the customer sending sizes and artwork.", evidenceQuote: "Request a quote: tell us the sizes and send your artwork.", sourceUrl: `${site}/services` }).run();
-  await db.insert(observations).values({ id: newId(), businessId: b.id, investigationId: inv, ref: "o2", kind: "offering", statement: "They fit the signs themselves.", evidenceQuote: "with our own fitting team", sourceUrl: `${site}/about` }).run();
+  await db.insert(observations).values({ id: newId(), businessId: b.id, investigationId: inv, ref: "o1", kind: "process", statement: "A quote starts with the customer sending sizes and artwork.", evidenceQuote: "Request a quote: tell us the sizes and send your artwork.", sourceUrl: `${site}/services` });
+  await db.insert(observations).values({ id: newId(), businessId: b.id, investigationId: inv, ref: "o2", kind: "offering", statement: "They fit the signs themselves.", evidenceQuote: "with our own fitting team", sourceUrl: `${site}/about` });
+  await attachEvidence(b.id);
   let oppId: string | null = null;
   if (o.idea) {
     const opp = (title: string, pitch: string, role: "primary" | "secondary", r: number, category: string, scope: string, a: number, c: number) =>
@@ -98,19 +103,19 @@ async function researched(b: B, o: { verdict: "qualified" | "needs_review" | "in
         .insert(opportunities)
         .values({ id: newId(), investigationId: inv, businessId: b.id, category, rank: r, role, source: "ai", title, problemHypothesis: "Quote requests may arrive without sizes or usable artwork, so pricing takes several messages (a guess, not verified).", proposedSolution: "A short quote form per kind of sign that asks for exactly what is needed to price it, with an upload for artwork.", whyRelevant: "Their site asks customers to send sizes and artwork to get a quote.", salesAngle: pitch, expectedValue: "Fewer back-and-forth messages per quote, and quotes that go out the same day.", scope, supportingFactKeys: ["o1", "estimate_policy"], assumptions: ["Quotes are priced by hand today"], validationQuestions: ["How do quote requests reach you today?", "How often is something missing from them?"], implementationEffort: "small", reusability: "high", risks: ["They may already use a quoting tool that is not visible on the site"], aiRatings: { value: 4, feasibility: 4, evidenceStrength: 3 }, attractivenessScore: a, confidenceScore: c, scoreBreakdown: { attractiveness: [], confidence: [], notes: ["Sample data"] }, components: [{ name: "Quote form per sign type", description: "Asks for sizes, finish, fitting and artwork.", evidence: ["o1"] }, { name: "One list of open quotes", description: "Every request with what is still missing.", evidence: ["estimate_policy"] }], promptVersion: "sample" })
         .returning()
-        .get();
-    oppId = (await opp(o.idea.title, o.idea.pitch, "primary", 1, o.idea.category ?? "estimate_quote_followup", "existing", 82, 71)).id;
+        .then(firstRow);
+    oppId = (await opp(o.idea.title, o.idea.pitch, "primary", 1, o.idea.category ?? "estimate_quote_followup", "existing", 82, 71))!.id;
     await opp("Fitting diary customers can see", "Saw you fit the signs yourselves: do customers ever ask when the fitters are coming?", "secondary", 2, "job_tracking", "new_for_customers", 64, 55);
   }
-  await db.update(businesses).set({ status: "profiled", verdict: o.verdict, verdictReasons: [o.reason], statusMessage: o.reason, summary: `Sign maker in ${b.city}: shop fronts, vehicle graphics and site hoardings, fitted by their own team.`, email: hasEmail ? b.email : null, emailSource: hasEmail ? "site" : null, emailSourceUrl: hasEmail ? `${site}/contact` : null, emailStatus: hasEmail ? "valid" : null, bestAttractiveness: o.idea ? 82 : null, bestConfidence: o.idea ? 71 : null, priority: o.idea ? 70 + (rank % 20) : null, investigatedAt: at, updatedAt: at }).where(eq(businesses.id, b.id)).run();
-  await db.insert(activities).values({ id: newId(), businessId: b.id, type: "system", content: `Researched: ${o.reason}`, createdAt: at }).run();
+  await db.update(businesses).set({ status: "profiled", verdict: o.verdict, verdictReasons: [o.reason], statusMessage: o.reason, summary: `Sign maker in ${b.city}: shop fronts, vehicle graphics and site hoardings, fitted by their own team.`, email: hasEmail ? b.email : null, emailSource: hasEmail ? "site" : null, emailSourceUrl: hasEmail ? `${site}/contact` : null, emailStatus: hasEmail ? "valid" : null, bestAttractiveness: o.idea ? 82 : null, bestConfidence: o.idea ? 71 : null, priority: o.idea ? 70 + (rank % 20) : null, investigatedAt: at, updatedAt: at }).where(eq(businesses.id, b.id));
+  await db.insert(activities).values({ id: newId(), businessId: b.id, type: "system", content: `Researched: ${o.reason}`, createdAt: at });
   if (o.verdict === "qualified") await setStage(b, "qualified", at);
   return oppId;
 }
 
 async function setStage(b: B, stage: PipelineStage, at: string) {
-  await db.update(prospects).set({ stage, updatedAt: at }).where(eq(prospects.businessId, b.id)).run();
-  await db.insert(activities).values({ id: newId(), businessId: b.id, type: "stage_change", content: `Stage set to ${stage}`, metadata: { to: stage, automatic: true }, createdAt: at }).run();
+  await db.update(prospects).set({ stage, updatedAt: at }).where(eq(prospects.businessId, b.id));
+  await db.insert(activities).values({ id: newId(), businessId: b.id, type: "stage_change", content: `Stage set to ${stage}`, metadata: { to: stage, automatic: true }, createdAt: at });
 }
 
 const SUBJECT = "Quotes that arrive ready to price?";
@@ -125,13 +130,13 @@ async function email(b: B, oppId: string | null, o: { step?: number; status?: st
   const sent = o.sentDaysAgo != null;
   const status = sent ? (o.status ?? "sent") : (o.status ?? "ready");
   const messageId = sent ? `<${id}@samples.example>` : null;
-  const first = step > 0 ? await db.select().from(outreachDrafts).where(eq(outreachDrafts.businessId, b.id)).orderBy(outreachDrafts.step).get() : null;
+  const first = step > 0 ? await db.select().from(outreachDrafts).where(eq(outreachDrafts.businessId, b.id)).orderBy(outreachDrafts.step).then(firstRow) : null;
   const body = o.body ?? (step === 1 ? followBody(b) : step === 2 ? lastBody(b) : firstBody(b));
   const issues = o.issue ? [{ severity: "block" as const, code: "placeholder", message: o.issue }] : [];
-  await db.insert(outreachDrafts).values({ id, businessId: b.id, opportunityId: oppId, campaignId: sent ? campaignSent : campaignOpen, step, style: "personal", channel: "email", toEmail: b.email, subject: SUBJECT, body, claims: step === 0 ? [{ text: "a quote with you starts with the customer sending sizes and artwork", factKeys: ["o1"] }] : [], warnings: issues.map((i) => i.message), validation: { passed: !issues.length, issues, statements: step === 0 ? [{ text: "a quote starts with sizes and artwork", verdict: "supported" as const, evidence: ["o1"] }] : [], checkedBy: "sample", checkedAt: ago(o.sentDaysAgo ?? 0) }, status, model: "sample (no model call)", costUsd: 0, promptVersion: "sample", messageId, inReplyTo: first?.messageId ?? null, sentAt: sent ? ago(o.sentDaysAgo!) : null, approvedBy: sent || status === "approved" ? "operator" : null, lastError: status === "bounced" ? "Bounced: the address does not exist." : null, createdAt: ago((o.sentDaysAgo ?? 0) + 0.2), updatedAt: ago(o.sentDaysAgo ?? 0) }).run();
+  await db.insert(outreachDrafts).values({ id, businessId: b.id, opportunityId: oppId, campaignId: sent ? campaignSent : campaignOpen, step, style: "personal", channel: "email", toEmail: b.email, subject: SUBJECT, body, claims: step === 0 ? [{ text: "a quote with you starts with the customer sending sizes and artwork", factKeys: ["o1"] }] : [], warnings: issues.map((i) => i.message), validation: { passed: !issues.length, issues, statements: step === 0 ? [{ text: "a quote starts with sizes and artwork", verdict: "supported" as const, evidence: ["o1"] }] : [], checkedBy: "sample", checkedAt: ago(o.sentDaysAgo ?? 0) }, status, model: "sample (no model call)", costUsd: 0, promptVersion: "sample", messageId, inReplyTo: first?.messageId ?? null, sentAt: sent ? ago(o.sentDaysAgo!) : null, approvedBy: sent || status === "approved" ? "operator" : null, lastError: status === "bounced" ? "Bounced: the address does not exist." : null, createdAt: ago((o.sentDaysAgo ?? 0) + 0.2), updatedAt: ago(o.sentDaysAgo ?? 0) });
   if (sent) {
-    await db.insert(emailEvents).values({ id: newId(), draftId: id, businessId: b.id, type: status === "bounced" ? "bounced" : "sent", detail: { response: "250 OK (sample)" }, createdAt: ago(o.sentDaysAgo!) }).run();
-    await db.insert(activities).values({ id: newId(), businessId: b.id, type: "email", content: `${step === 0 ? "Outreach email" : step === 1 ? "Follow-up" : "Last note"} sent: "${SUBJECT}" to ${b.email}`, metadata: { draftId: id }, createdAt: ago(o.sentDaysAgo!) }).run();
+    await db.insert(emailEvents).values({ id: newId(), draftId: id, businessId: b.id, type: status === "bounced" ? "bounced" : "sent", detail: { response: "250 OK (sample)" }, createdAt: ago(o.sentDaysAgo!) });
+    await db.insert(activities).values({ id: newId(), businessId: b.id, type: "email", content: `${step === 0 ? "Outreach email" : step === 1 ? "Follow-up" : "Last note"} sent: "${SUBJECT}" to ${b.email}`, metadata: { draftId: id }, createdAt: ago(o.sentDaysAgo!) });
     if (step === 0 && status === "sent") await setStage(b, "contacted", ago(o.sentDaysAgo!));
   } else if (step === 0 && status !== "needs_review") await setStage(b, "ready_to_contact", ago(0.1));
   return { id, messageId };
@@ -140,8 +145,8 @@ async function email(b: B, oppId: string | null, o: { step?: number; status?: st
 /** They wrote back. The reply is read by the product's own code, so answers and next actions appear as they would for a real one. */
 async function reply(b: B, draft: { id: string; messageId: string | null }, o: { text: string; from: string; daysAgo: number; category: Parameters<typeof applyReplyClassification>[1]; summary: string; suggested?: string; confidence?: number }) {
   const id = newId();
-  await db.insert(inboundEmails).values({ id, businessId: b.id, draftId: draft.id, messageId: `<reply-${id}@${b.domain}>`, inReplyTo: draft.messageId, fromEmail: `${o.from.toLowerCase()}@${b.domain}`, fromName: o.from, subject: `Re: ${SUBJECT}`, bodyText: o.text, receivedAt: ago(o.daysAgo), kind: "reply", matchedBy: "thread" }).run();
-  await db.insert(activities).values({ id: newId(), businessId: b.id, type: "email", content: `Reply received from ${o.from}: ${o.text.slice(0, 120)}`, metadata: { inboundId: id }, createdAt: ago(o.daysAgo) }).run();
+  await db.insert(inboundEmails).values({ id, businessId: b.id, draftId: draft.id, messageId: `<reply-${id}@${b.domain}>`, inReplyTo: draft.messageId, fromEmail: `${o.from.toLowerCase()}@${b.domain}`, fromName: o.from, subject: `Re: ${SUBJECT}`, bodyText: o.text, receivedAt: ago(o.daysAgo), kind: "reply", matchedBy: "thread" });
+  await db.insert(activities).values({ id: newId(), businessId: b.id, type: "email", content: `Reply received from ${o.from}: ${o.text.slice(0, 120)}`, metadata: { inboundId: id }, createdAt: ago(o.daysAgo) });
   await setStage(b, "replied", ago(o.daysAgo));
   await applyReplyClassification(id, o.category, "sample-reader", { confidence: o.confidence ?? 0.94, summary: o.summary, suggestedReply: o.suggested ?? null });
   return id;
@@ -162,8 +167,8 @@ await found({ name: "SignRight Leeds", chain: true, foundDaysAgo: 1 });
 // ---- 2. Research that needs a person
 {
   const b = await found({ name: "Calder Sign Works", foundDaysAgo: 3 });
-  await db.insert(investigations).values({ id: newId(), businessId: b.id, status: "failed", startedAt: ago(2), finishedAt: ago(2), durationMs: 1300, error: `Website could not be fetched: DNS lookup failed for ${b.domain}` }).run();
-  await db.update(businesses).set({ status: "failed", statusMessage: `Website could not be fetched: DNS lookup failed for ${b.domain}` }).where(eq(businesses.id, b.id)).run();
+  await db.insert(investigations).values({ id: newId(), businessId: b.id, status: "failed", startedAt: ago(2), finishedAt: ago(2), durationMs: 1300, error: `Website could not be fetched: DNS lookup failed for ${b.domain}` });
+  await db.update(businesses).set({ status: "failed", statusMessage: `Website could not be fetched: DNS lookup failed for ${b.domain}` }).where(eq(businesses.id, b.id));
 }
 await researched(await found({ name: "Headingley Signs" }), { verdict: "no_contact", reason: "No public email address was found on the 4 pages read; research stopped there." });
 await researched(await found({ name: "Otley Road Signs" }), { verdict: "needs_review", reason: "One idea, but it rests on a single observation: have a look before an email is written.", idea: IDEA });
@@ -211,7 +216,7 @@ await researched(await found({ name: "Wharfedale Neon", kind: "Neon sign shop" }
   const { b, opp } = await qualified({ name: "Ilkley Sign Workshop" }, 6);
   await email(b, opp, { sentDaysAgo: 4, status: "bounced" });
   await addSuppression(b.email, "bounced", "The address rejected an outreach email");
-  await db.update(businesses).set({ emailStatus: "invalid" }).where(eq(businesses.id, b.id)).run();
+  await db.update(businesses).set({ emailStatus: "invalid" }).where(eq(businesses.id, b.id));
   await setStage(b, "qualified", ago(4));
 }
 
@@ -259,25 +264,25 @@ await researched(await found({ name: "Wharfedale Neon", kind: "Neon sign shop" }
   const { b, opp } = await qualified({ name: "Farsley Signs" }, 20);
   const d = await email(b, opp, { sentDaysAgo: 15 });
   const r = await reply(b, d, { from: "Helen", daysAgo: 10, text: "Yes, let's talk. Thursday at 10 works.\n\nHelen", category: "wants_meeting", summary: "They accepted a call on Thursday at 10." });
-  await db.update(inboundEmails).set({ handledAt: ago(9) }).where(eq(inboundEmails.id, r)).run();
+  await db.update(inboundEmails).set({ handledAt: ago(9) }).where(eq(inboundEmails.id, r));
   await setStage(b, "meeting_scheduled", ago(9));
 }
 {
   const { b, opp } = await qualified({ name: "Kippax Sign Makers" }, 30);
   const d = await email(b, opp, { sentDaysAgo: 25 });
   const r = await reply(b, d, { from: "Owen", daysAgo: 20, text: "Send me a proposal with a price.\n\nOwen", category: "interested", summary: "They asked for a proposal with a price." });
-  await db.update(inboundEmails).set({ handledAt: ago(19) }).where(eq(inboundEmails.id, r)).run();
-  await db.update(outreachDrafts).set({ status: "archived" }).where(eq(outreachDrafts.inboundId, r)).run();
+  await db.update(inboundEmails).set({ handledAt: ago(19) }).where(eq(inboundEmails.id, r));
+  await db.update(outreachDrafts).set({ status: "archived" }).where(eq(outreachDrafts.inboundId, r));
   await setStage(b, "proposal_sent", ago(12));
   // The operator's own plan, overdue: the app never replaces it.
-  await db.update(prospects).set({ nextAction: "Call Owen about the proposal", nextActionAt: ago(2), nextActionKey: null, priority: "high" }).where(eq(prospects.businessId, b.id)).run();
+  await db.update(prospects).set({ nextAction: "Call Owen about the proposal", nextActionAt: ago(2), nextActionKey: null, priority: "high" }).where(eq(prospects.businessId, b.id));
 }
 {
   const { b, opp } = await qualified({ name: "Boston Spa Signs" }, 50);
   const d = await email(b, opp, { sentDaysAgo: 45 });
   const r = await reply(b, d, { from: "Grace", daysAgo: 40, text: "Looks great, let's go ahead.\n\nGrace", category: "interested", summary: "They want to go ahead." });
-  await db.update(inboundEmails).set({ handledAt: ago(39) }).where(eq(inboundEmails.id, r)).run();
-  await db.update(outreachDrafts).set({ status: "archived" }).where(eq(outreachDrafts.inboundId, r)).run();
+  await db.update(inboundEmails).set({ handledAt: ago(39) }).where(eq(inboundEmails.id, r));
+  await db.update(outreachDrafts).set({ status: "archived" }).where(eq(outreachDrafts.inboundId, r));
   await setStage(b, "won", ago(30));
 }
 
@@ -326,8 +331,8 @@ if (EXTRA > 0) {
         // conversations the operator moved on: a meeting, a proposal, won or lost
         const d = await email(b, opp, { sentDaysAgo: 18 + (i % 20) });
         const rid = await reply(b, d, { from: "Alex", daysAgo: 12 + (i % 6), text: "Let's talk.\n\nAlex", category: "wants_meeting", summary: "They agreed to a call." });
-        await db.update(inboundEmails).set({ handledAt: ago(11) }).where(eq(inboundEmails.id, rid)).run();
-        await db.update(outreachDrafts).set({ status: "archived" }).where(eq(outreachDrafts.inboundId, rid)).run();
+        await db.update(inboundEmails).set({ handledAt: ago(11) }).where(eq(inboundEmails.id, rid));
+        await db.update(outreachDrafts).set({ status: "archived" }).where(eq(outreachDrafts.inboundId, rid));
         const stage = (["meeting_scheduled", "proposal_sent", "won", "lost"] as const)[(i / 20 | 0) % 4];
         await setStage(b, stage, ago(3 + (i % 7)));
       }
@@ -336,7 +341,7 @@ if (EXTRA > 0) {
 }
 
 // ---- finish: the search knows what it found; every business gets its planned next action
-await db.update(searches).set({ stats: { providerResults: { csv: { found: rank } }, created: rank, merged: 0, skippedNoWebsite: 0, total: rank, attribution: ["Sample data"] } }).where(eq(searches.id, SEARCH_ID)).run();
+await db.update(searches).set({ stats: { providerResults: { csv: { found: rank } }, created: rank, merged: 0, skippedNoWebsite: 0, total: rank, attribution: ["Sample data"] } }).where(eq(searches.id, SEARCH_ID));
 const plan = await planFollowUps();
 console.log(`Sample scenarios: ${rank} fictional businesses added (search "Sample scenarios"); ${plan.planned} next actions planned. No email was sent and nothing was spent.`);
 closeDatabase();

@@ -9,7 +9,7 @@
  */
 import { suggestSubjects } from "@/lib/ai/outreach";
 import { and, desc, eq, inArray, ne } from "drizzle-orm";
-import { getDb } from "@/db/client";
+import { getDb, firstRow } from "@/db/client";
 import { businesses, facts, observations, opportunities, outreachDrafts, type DraftIssue, type DraftValidation } from "@/db/schema";
 import { nowIso } from "@/lib/ids";
 import { businessIdsOf, draftInWorkspace, workspaceId } from "@/lib/workspace";
@@ -18,6 +18,7 @@ import { getState, setState, getSettings, type AppSettings } from "@/lib/setting
 import { buildEvidencePack, type EvidencePack } from "./evidence";
 import { campaignInWorkspace } from "./campaigns";
 import { recipientOf, sendBlockers } from "./eligibility";
+import { contentDigest } from "./decision";
 import { STEP, stepLabel } from "./steps";
 import { checkAnswerText, checkEmailText, hasBlock } from "./validate";
 
@@ -28,13 +29,17 @@ export const REVIEW_STATUSES = ["needs_review", "ready", "approved", "excluded"]
 /** What the operator said about themselves in the profile: a figure from there may appear in an email. */
 const senderSaysOf = (s: AppSettings) => [s.offer, s.offerResult, s.proofPoints].filter(Boolean).join(" ");
 
-type SignatureSettings = Pick<AppSettings, "senderName" | "senderTitle" | "senderCompany" | "senderWebsite" | "postalAddress"> & Partial<Pick<AppSettings, "signature" | "optOutLine">>;
+type SignatureSettings = Pick<AppSettings, "senderName" | "senderTitle" | "senderCompany" | "senderWebsite"> & Partial<Pick<AppSettings, "signature" | "optOutLine">>;
 
-/** The signature lines without the opt-out sentence: the operator's own text when they wrote one, otherwise built from their details. */
+/**
+ * The signature lines without the opt-out sentence: the operator's own text when they wrote one, otherwise
+ * built from their details. The postal address is kept on file and is not part of it (decision D75): someone
+ * who wants it under their name writes it into their own signature.
+ */
 export function signatureLines(s: SignatureSettings): string {
   const own = (s.signature ?? "").replace(/\r/g, "").trim();
   if (own) return own;
-  return [s.senderName, [s.senderTitle, s.senderCompany].filter(Boolean).join(", "), s.senderWebsite, s.postalAddress].map((l) => l.trim()).filter(Boolean).join("\n");
+  return [s.senderName, [s.senderTitle, s.senderCompany].filter(Boolean).join(", "), s.senderWebsite].map((l) => l.trim()).filter(Boolean).join("\n");
 }
 
 /** The signature every email ends with: appended by code from Settings, never written by the model. */
@@ -55,9 +60,9 @@ export function composeEmailBody(body: string, s: Parameters<typeof signatureBlo
 export async function draftEvidence(draft: Pick<Draft, "id" | "businessId" | "campaignId" | "step">): Promise<{ pack: EvidencePack; others: { subject: string; body: string; label: string }[] }> {
   const db = await getDb();
   const [factRows, obsRows, opp] = await Promise.all([
-    db.select().from(facts).where(eq(facts.businessId, draft.businessId)).all(),
-    db.select().from(observations).where(eq(observations.businessId, draft.businessId)).all(),
-    db.select().from(opportunities).where(eq(opportunities.businessId, draft.businessId)).orderBy(opportunities.rank).limit(1).get(),
+    db.select().from(facts).where(eq(facts.businessId, draft.businessId)),
+    db.select().from(observations).where(eq(observations.businessId, draft.businessId)),
+    db.select().from(opportunities).where(eq(opportunities.businessId, draft.businessId)).orderBy(opportunities.rank).limit(1).then(firstRow),
   ]);
   return { pack: buildEvidencePack(factRows, obsRows, opp ?? null), others: await batchPeers(draft.campaignId, draft.businessId, draft.step) };
 }
@@ -75,8 +80,7 @@ export async function batchPeers(_campaignId: string | null, businessId: string,
     .innerJoin(businesses, eq(businesses.id, outreachDrafts.businessId))
     .where(and(eq(businesses.workspaceId, await workspaceId()), eq(outreachDrafts.step, step), ne(outreachDrafts.businessId, businessId), inArray(outreachDrafts.status, ["needs_review", "ready", "approved", "queued", "sending", "sent"])))
     .orderBy(desc(outreachDrafts.createdAt))
-    .limit(12)
-    .all();
+    .limit(12);
   return rows.map((r) => ({ subject: r.subject ?? "", body: r.body, label: r.label }));
 }
 
@@ -104,7 +108,7 @@ export async function suggestSubjectsFor(draftId: string): Promise<{ ok: boolean
   if (!draft) return { ok: false, error: "Email not found" };
   if (!REVIEW_STATUSES.includes(draft.status)) return { ok: false, error: "This email can no longer be edited" };
   if (draft.step !== 0) return { ok: false, error: "A follow-up keeps the subject of the first email" };
-  const biz = (await db.select().from(businesses).where(eq(businesses.id, draft.businessId)).get())!;
+  const biz = (await db.select().from(businesses).where(eq(businesses.id, draft.businessId)).then(firstRow))!;
   const previous = await subjectIdeasFor(draftId);
   const others = await batchPeers(draft.campaignId, draft.businessId, draft.step);
   const res = await suggestSubjects({ businessId: biz.id, businessName: biz.name, subject: draft.subject ?? "", body: draft.body, tried: previous?.tried ?? [], others: others.map((o) => ({ subject: o.subject ?? "" })) });
@@ -124,7 +128,7 @@ export async function saveDraftEdit(draftId: string, subject: string, body: stri
   if (!cleanBody) return { ok: false, error: "The email body is empty" };
   const edited = cleanSubject !== (draft.subject ?? "") || cleanBody !== draft.body;
   if (!edited) return { ok: true };
-  const biz = (await db.select().from(businesses).where(eq(businesses.id, draft.businessId)).get())!;
+  const biz = (await db.select().from(businesses).where(eq(businesses.id, draft.businessId)).then(firstRow))!;
   const settings = await getSettings();
   const normalized = (s: string) => s.toLowerCase().replace(/\s+/g, " ");
   const claims = draft.claims.filter((c) => normalized(cleanBody).includes(normalized(c.text)));
@@ -138,7 +142,7 @@ export async function saveDraftEdit(draftId: string, subject: string, body: stri
   // The claim check ran on the old text: its statements no longer describe this email.
   const validation: DraftValidation = { passed: !hasBlock(issues), issues, checkedBy: null, checkedAt: nowIso() };
   const status = draft.status === "excluded" ? "excluded" : validation.passed ? (draft.status === "approved" ? "approved" : "ready") : "needs_review";
-  await db.update(outreachDrafts).set({ subject: cleanSubject, body: cleanBody, claims, validation, warnings: issues.map((i) => i.message), status, editedByUser: true, updatedAt: nowIso() }).where(eq(outreachDrafts.id, draftId)).run();
+  await db.update(outreachDrafts).set({ subject: cleanSubject, body: cleanBody, claims, validation, warnings: issues.map((i) => i.message), status, editedByUser: true, updatedAt: nowIso() }).where(eq(outreachDrafts.id, draftId));
   await logActivity(draft.businessId, "note", "Outreach email edited.", { draftId });
   return { ok: true };
 }
@@ -150,7 +154,7 @@ export async function approveDraft(draftId: string, by: "operator" | "autopilot"
   if (!draft) return { ok: false, error: "Email not found" };
   if (draft.status === "approved") return { ok: true };
   if (!["needs_review", "ready"].includes(draft.status)) return { ok: false, error: `This email is ${draft.status} and cannot be approved` };
-  const biz = (await db.select().from(businesses).where(eq(businesses.id, draft.businessId)).get())!;
+  const biz = (await db.select().from(businesses).where(eq(businesses.id, draft.businessId)).then(firstRow))!;
   const blockers = await sendBlockers(draft, biz, await getSettings());
   if (blockers.length) return { ok: false, error: blockers.join(" ") };
   // An email from before the checks existed has never been read by them: run the fixed checks now, so an approval of it is an informed one.
@@ -163,8 +167,10 @@ export async function approveDraft(draftId: string, by: "operator" | "autopilot"
   const validation: DraftValidation = { ...(draft.validation ?? { checkedAt: nowIso() }), passed: !overridden, issues: textIssues, overridden: overridden || undefined, checkedAt: draft.validation?.checkedAt ?? nowIso() };
   // The autopilot only ever passes on an email whose checks all passed: it has no last word to override them with.
   if (by === "autopilot" && (overridden || draft.status !== "ready")) return { ok: false, error: "Only an email whose checks all passed goes out on its own" };
-  const claimed = await db.update(outreachDrafts).set({ status: "approved", approvedBy: by, toEmail: recipientOf(draft, biz), validation, updatedAt: nowIso() }).where(and(eq(outreachDrafts.id, draftId), eq(outreachDrafts.status, draft.status))).run();
-  if (!claimed.rowsAffected) return { ok: false, error: "This email changed meanwhile" };
+  // The approval is of exactly this: this text, to this address, for this offer, resting on this evidence.
+  const approvedDigest = contentDigest(draft, recipientOf(draft, biz));
+  const claimed = await db.update(outreachDrafts).set({ status: "approved", approvedBy: by, approvedDigest, toEmail: recipientOf(draft, biz), validation, updatedAt: nowIso() }).where(and(eq(outreachDrafts.id, draftId), eq(outreachDrafts.status, draft.status)));
+  if (!claimed.rowCount) return { ok: false, error: "This email changed meanwhile" };
   await logActivity(draft.businessId, "system", by === "autopilot" ? `${stepLabel(draft.step)} passed on for sending by the autopilot (all checks passed, the waiting time is over).` : overridden ? "Outreach email approved by the operator although a check had failed." : "Outreach email approved for sending.", { draftId, by });
   return { ok: true };
 }
@@ -173,7 +179,7 @@ export async function approveDraft(draftId: string, by: "operator" | "autopilot"
 export async function approveAllReady(campaignId: string): Promise<number> {
   if (!(await campaignInWorkspace(campaignId))) return 0;
   const db = await getDb();
-  const ready = await db.select({ id: outreachDrafts.id }).from(outreachDrafts).where(and(eq(outreachDrafts.campaignId, campaignId), eq(outreachDrafts.status, "ready"), inArray(outreachDrafts.businessId, businessIdsOf(db, await workspaceId())))).all();
+  const ready = await db.select({ id: outreachDrafts.id }).from(outreachDrafts).where(and(eq(outreachDrafts.campaignId, campaignId), eq(outreachDrafts.status, "ready"), inArray(outreachDrafts.businessId, businessIdsOf(db, await workspaceId()))));
   let n = 0;
   for (const d of ready) if ((await approveDraft(d.id)).ok) n++;
   return n;
@@ -181,7 +187,7 @@ export async function approveAllReady(campaignId: string): Promise<number> {
 
 export async function unapproveDraft(draftId: string) {
   const db = await getDb();
-  await db.update(outreachDrafts).set({ status: "ready", approvedBy: null, updatedAt: nowIso() }).where(and(eq(outreachDrafts.id, draftId), eq(outreachDrafts.status, "approved"), inArray(outreachDrafts.businessId, businessIdsOf(db, await workspaceId())))).run();
+  await db.update(outreachDrafts).set({ status: "ready", approvedBy: null, approvedDigest: null, updatedAt: nowIso() }).where(and(eq(outreachDrafts.id, draftId), eq(outreachDrafts.status, "approved"), inArray(outreachDrafts.businessId, businessIdsOf(db, await workspaceId()))));
 }
 
 /** Takes a recipient out of the batch without deleting the email. */
@@ -189,7 +195,7 @@ export async function excludeDraft(draftId: string) {
   const db = await getDb();
   const draft = await draftInWorkspace(draftId);
   if (!draft || !["needs_review", "ready", "approved"].includes(draft.status)) return;
-  await db.update(outreachDrafts).set({ status: "excluded", updatedAt: nowIso() }).where(eq(outreachDrafts.id, draftId)).run();
+  await db.update(outreachDrafts).set({ status: "excluded", updatedAt: nowIso() }).where(eq(outreachDrafts.id, draftId));
   await logActivity(draft.businessId, "system", "Excluded from the outreach batch by the operator.", { draftId });
 }
 
@@ -197,5 +203,5 @@ export async function restoreDraft(draftId: string) {
   const db = await getDb();
   const draft = await draftInWorkspace(draftId);
   if (!draft || draft.status !== "excluded") return;
-  await db.update(outreachDrafts).set({ status: draft.validation?.passed ? "ready" : "needs_review", updatedAt: nowIso() }).where(eq(outreachDrafts.id, draftId)).run();
+  await db.update(outreachDrafts).set({ status: draft.validation?.passed ? "ready" : "needs_review", updatedAt: nowIso() }).where(eq(outreachDrafts.id, draftId));
 }

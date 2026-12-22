@@ -5,7 +5,7 @@
  * budget guard and the System page read.
  */
 import { and, desc, eq, gte, isNotNull, sql } from "drizzle-orm";
-import { getDb } from "@/db/client";
+import { getDb, firstRow } from "@/db/client";
 import { investigations, pages } from "@/db/schema";
 import { websiteDomain } from "@/lib/discovery/normalize";
 import { businessInWorkspace } from "@/lib/workspace";
@@ -25,21 +25,24 @@ export interface StoredPages {
  * Pages from the latest finished investigation of this business, when they were
  * kept with their HTML, belong to the same website and are younger than `maxAgeDays`.
  */
-export async function loadStoredPages(businessId: string, website: string, maxAgeDays: number): Promise<StoredPages | null> {
+export async function loadStoredPages(businessId: string, website: string, maxAgeDays: number, resume?: { since: string }): Promise<StoredPages | null> {
   // Research kept for another workspace's business is not there for this one.
   if (!(await businessInWorkspace(businessId))) return null;
   const db = await getDb();
   const inv = await db
     .select({ id: investigations.id, startedAt: investigations.startedAt, verdict: investigations.verdict })
     .from(investigations)
-    .where(and(eq(investigations.businessId, businessId), eq(investigations.status, "done")))
+    // Ordinarily only finished research is reused. `resume`: the same job is being tried again after it was cut
+    // short (a crash, a timeout, a failed model call); the pages its earlier try read and paid for are taken up
+    // again, whatever state that try was left in.
+    .where(and(eq(investigations.businessId, businessId), resume ? gte(investigations.startedAt, resume.since) : eq(investigations.status, "done")))
     .orderBy(desc(investigations.startedAt))
     .limit(1)
-    .get();
+    .then(firstRow);
   if (!inv) return null;
   const ageDays = (Date.now() - new Date(inv.startedAt).getTime()) / 86_400_000;
   if (!(ageDays <= maxAgeDays)) return null;
-  const rows = await db.select().from(pages).where(and(eq(pages.investigationId, inv.id), isNotNull(pages.html))).all();
+  const rows = await db.select().from(pages).where(and(eq(pages.investigationId, inv.id), isNotNull(pages.html)));
   const domain = websiteDomain(website);
   // The site the business record names, plus the site its homepage redirected to (a shop acquired by a
   // group, a moved domain): pages on either belong to this website. Measured once: a redirect made every
@@ -73,6 +76,6 @@ export async function creditsUsedThisMonth(): Promise<{ credits: number; investi
     .select({ credits: sql<number>`coalesce(sum(${investigations.creditsUsed}), 0)`, n: sql<number>`sum(case when ${investigations.creditsUsed} > 0 then 1 else 0 end)` })
     .from(investigations)
     .where(gte(investigations.startedAt, since))
-    .get();
+    .then(firstRow);
   return { credits: Number(row?.credits ?? 0), investigations: Number(row?.n ?? 0), since };
 }

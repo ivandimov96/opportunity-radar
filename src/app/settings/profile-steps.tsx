@@ -13,6 +13,10 @@ import { signatureBlock, signatureLines } from "@/lib/outreach/drafts";
 import { AddressFields } from "./address-fields";
 import { AudienceEditor } from "./audience-editor";
 import { ProfessionPicker } from "./profession-picker";
+import { OffersEditor } from "./offers-editor";
+import { FitSignsPicker } from "./fit-signs-picker";
+import { suggestedSigns } from "@/lib/fit-signs";
+import { OFFER_KINDS, OFFER_KIND_LABEL, OFFER_NAME_MAX } from "@/lib/offers";
 import { Field as FormField } from "./parts";
 
 export const PROFILE_STEPS = ["you", "offer", "audience", "extras"] as const;
@@ -20,13 +24,13 @@ export type ProfileStep = (typeof PROFILE_STEPS)[number];
 
 /** The question a step asks, and one line on why. */
 export const PROFILE_STEP_TEXT: Record<ProfileStep, [string, string]> = {
-  you: ["Who is writing?", "Your emails are signed with this. A name and a postal address are all that is needed to send."],
+  you: ["Who is writing?", "Your emails are signed with your name. The address is kept on file and is not put in your emails."],
   offer: ["What do you sell?", "Two sentences are enough. They decide what your emails say and which businesses are worth writing to."],
   audience: ["Who do you sell to?", "Pick the kinds of business and where they are. Your searches are made from this."],
   extras: ["Finishing touches", "All optional. Each one makes your emails a little more yours."],
 };
 /** The cards of the settings a step saves. */
-export const PROFILE_STEP_SECTIONS: Record<ProfileStep, string[]> = { you: ["sender", "signature"], offer: ["offer"], audience: ["audience"], extras: ["tone"] };
+export const PROFILE_STEP_SECTIONS: Record<ProfileStep, string[]> = { you: ["sender", "signature"], offer: ["offer"], audience: ["audience", "fit"], extras: ["tone"] };
 
 /** Whether each step has what it needs. The first three are needed; the last is optional. */
 export function profileStepDone(s: AppSettings): Record<ProfileStep, boolean> {
@@ -36,6 +40,37 @@ export function profileStepDone(s: AppSettings): Record<ProfileStep, boolean> {
     audience: s.targetKinds.length > 0 && s.targetPlaces.length > 0,
     extras: Boolean(s.bookingLink || s.proofPoints || s.voiceSamples),
   };
+}
+
+/**
+ * What makes a business worth writing to: ready-made signs to tick, and the seller's own. The research checks
+ * every website for them. Nothing has to be ticked. `withExamples` adds "customers you already have" (Settings).
+ */
+export function FitFields({ s, withExamples = false }: { s: AppSettings; withExamples?: boolean }) {
+  return (
+    <>
+      <div>
+        {withExamples && (
+          <>
+            <div className="block text-sm font-medium text-ink mb-1">
+              What makes a business worth writing to? <span className="text-xs font-normal text-ink-faint">optional</span>
+            </div>
+            <p className="text-xs text-ink-muted mb-2.5">Tick what fits. Each website is checked for it, and the email starts from what was found.</p>
+          </>
+        )}
+        <FitSignsPicker initial={s.fitSigns} suggestions={suggestedSigns(s.profession, s.offerKind)} />
+      </div>
+      {withExamples && (
+        <div>
+          <label htmlFor="exampleCustomers" className="block text-sm font-medium text-ink mb-1">
+            Customers you already have <span className="text-xs font-normal text-ink-faint">optional</span>
+          </label>
+          <p className="text-xs text-ink-muted mb-2">Two or three, by name or by kind. They show what a good customer looks like; they are never mentioned in an email.</p>
+          <textarea id="exampleCustomers" className="textarea" name="exampleCustomers" maxLength={300} rows={2} defaultValue={s.exampleCustomers} placeholder="A dental practice with four chairs. Two family-run garages." />
+        </div>
+      )}
+    </>
+  );
 }
 
 /** `firstRun`: the first-run setup, which asks only for what is needed and leaves the rest folded away. */
@@ -71,7 +106,7 @@ export function ProfileStepFields({ step, s, countries, firstRun = false }: { st
         <div id="signature" className="mx-6 mb-6 rounded-xl border border-line bg-surface-2 px-4 py-4">
           <div className="text-xs font-semibold uppercase tracking-wide text-ink-faint">How your emails end</div>
           <pre className="letter-text font-sans whitespace-pre-wrap text-ink mt-2">{signatureBlock(s)}</pre>
-          {!signatureBlock(s).trim() && <p className="text-sm text-ink-muted mt-2">Fill in your name and address, and your signature appears here.</p>}
+          {!signatureBlock(s).trim() && <p className="text-sm text-ink-muted mt-2">Fill in your name, and your signature appears here.</p>}
           <details className="mt-3" open={Boolean(s.signature)}>
             <summary className="disclosure text-xs text-ink-muted">Write my own signature</summary>
             {/* Editable: what is typed here is used as written. Left as it is, it follows the details above. */}
@@ -106,22 +141,40 @@ export function ProfileStepFields({ step, s, countries, firstRun = false }: { st
           </select>
           <p className="text-xs text-ink-muted mt-1.5 leading-relaxed">Every first email ends with one easy question: may I send you this? Pick what you can deliver when they say yes.</p>
         </div>
+        {/* How an email speaks of it: someone who does a job, supplies a product, builds software or advises. */}
+        <div>
+          <label htmlFor="offerKind" className="block text-sm font-medium text-ink mb-1.5">
+            What kind of thing is it?
+          </label>
+          <select id="offerKind" name="offerKind" className="select" defaultValue={s.offerKind}>
+            <option value="">Not said</option>
+            {OFFER_KINDS.map((k) => (
+              <option key={k} value={k}>
+                {OFFER_KIND_LABEL[k]}
+              </option>
+            ))}
+          </select>
+          <p className="text-xs text-ink-muted mt-1.5 leading-relaxed">An email about a service says what you would do for them; one about a product says what it is and what it is for.</p>
+        </div>
+        {/* More than one thing to sell: a name for this one, and the others. Not asked in the first-run setup. */}
+        {!firstRun && (
+          <>
+            <FormField wide label="A short name for this offer" name="offerName" maxLength={OFFER_NAME_MAX} value={s.offerName} optional placeholder="Custom software" hint="Only you see it. It is how you pick this offer when you start a search." />
+            <div className="pt-5 border-t border-line">
+              <OffersEditor initial={s.offers} />
+            </div>
+          </>
+        )}
       </div>
     )}
 
     {step === "audience" && (
       <div className="px-6 py-5 space-y-6">
         <AudienceEditor initial={{ kinds: s.targetKinds, places: s.targetPlaces, sizes: s.targetSizes, needsWebsite: s.targetNeedsWebsite, needsPhone: s.targetNeedsPhone, exclude: s.excludeKinds }} countries={countries} />
-        <div>
-          <label htmlFor="fitSigns" className="block text-sm font-medium text-ink mb-1">
-            What shows that a business is a good fit? <span className="text-xs font-normal text-ink-faint">optional</span>
-          </label>
-          <p className="text-xs text-ink-muted mb-2">What you would look for on their website yourself. One sign per sentence. Research checks each business against these.</p>
-          <textarea id="fitSigns" className="textarea" name="fitSigns" maxLength={PROFILE_RULES.fitSigns.max} rows={3} defaultValue={s.fitSigns} placeholder="They take bookings by phone. Their website has no way to ask for a quote." />
-        </div>
+        {/* In the first-run setup this is a step of its own (FitFields). */}
+        {!firstRun && <FitFields s={s} withExamples />}
       </div>
     )}
-
     {step === "extras" && (
       <div className="space-y-5 px-6 py-5">
         <FormField wide label="Booking link" name="bookingLink" {...fieldLimits("bookingLink")} value={s.bookingLink} optional placeholder="https://cal.com/you/intro" hint="Offered when someone asks for a call. It is the only link an email may contain." />

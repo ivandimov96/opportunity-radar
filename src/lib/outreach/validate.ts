@@ -8,11 +8,12 @@ import type { DraftIssue } from "@/db/schema";
 import { listPlaybooks } from "@/lib/industries";
 import { TOOL_SIGNATURES } from "@/lib/research/detect";
 import type { EvidencePack } from "./evidence";
+import { FIRST_EMAIL_EXAMPLE } from "@/lib/ai/prompts";
 
 export interface EmailText {
   subject: string;
   body: string;
-  claims: { text: string; factKeys: string[] }[];
+  claims: { text: string; factKeys: string[]; start?: number; end?: number; evidenceIds?: string[] }[];
 }
 
 export interface CheckContext {
@@ -53,10 +54,59 @@ const BANNED_PHRASES = [
   "just following up",
   "just bumping",
   "did you see my",
+  // How the sender found them, or a wish: an opening every mass mailing shares.
+  "i came across your",
+  "i stumbled upon",
+  "i stumbled across",
+  "i was browsing",
+  "wanted to reach out",
+  "reaching out to",
+  "reaching out because",
+  // Fillers of a follow-up that brings nothing new.
+  "just checking in",
+  "checking in to see",
+  "circling back",
+  "any thoughts?",
+  "quick question",
+  // The vocabulary of adverts and of machine-written email.
+  "leverage",
+  "seamless",
+  "streamline",
+  "supercharge",
+  "skyrocket",
+  "hassle-free",
+  "hassle free",
+  "world-class",
+  "world class",
+  "best-in-class",
+  "best in class",
+  "tailored solution",
+  "in today's",
+  "in today’s",
+  "fast-paced",
+  "moreover",
+  "furthermore",
+  "i'd love to",
+  "i’d love to",
+  "i would love to",
+  "excited to",
+  "no-brainer",
+  "win-win",
 ];
+/** Pressure: urgency or scarcity in an email to a stranger. */
+const PRESSURE_RE = /\b(asap|act now|right away|limited time|last chance|today only|don[’']t miss|hurry|before it[’']s too late|spots? (?:are )?(?:left|filling))\b/i;
+/** A first email is read on a phone by whoever opens the inbox: a sentence longer than this is two sentences. */
+export const SENTENCE_MAX_WORDS = 22;
+/** How many sentences of a first email may begin with the sender ("I", "We", "My", "Our"). */
+export const SENDER_STARTS_MAX = 2;
+const SENDER_START_RE = /^(i|i[’']m|i[’']d|i[’']ve|i[’']ll|we|we[’']re|we[’']d|we[’']ve|we[’']ll|my|our)\b/i;
 const PLACEHOLDER_RE = /\[[^\]\n]{1,40}\]|\{\{[^}]*\}\}|<[a-z_ ]{2,30}>|\bX{3,}\b|\bTBD\b|lorem ipsum/i;
 /** States as a fact that the business lacks something: nothing on a website can prove that. */
 const ABSENCE_RE = /\byou (?:currently |still )?(?:don[’']t|do not|didn[’']t|did not) (?:seem to |appear to )?(?:have|offer|use|provide|accept|take|do)\b|\byou(?:r (?:site|website|business|company|team|shop|practice))? (?:lacks?|is missing|are missing|has no|have no)\b|\bthere(?:[’']s| is) no (?:way|option)\b/i;
+/** States that the business does something in one way only: a page that mentions one way says nothing about the others. */
+const EXCLUSIVE_RE = /\byou(?:r (?:site|website|business|company|team|shop|practice|staff))? (?:only|solely|exclusively|just) (?:take|accept|offer|do|use|have|work|book|sell|handle)\w*\b|\b(?:only|solely|exclusively) (?:take|accept|offer)s? (?:bookings?|orders?|appointments?|payments?|enquiries|inquiries)\b|\bbookings? (?:are|is) (?:only|solely|exclusively)\b/i;
+/** States that the business is losing something: nothing on a website shows that. */
+const LOSS_RE = /\byou(?:[’']re| are| may be| might be| could be)? (?:los(?:e|ing)|miss(?:ing)? out on|missing|leav(?:e|ing) (?:money|revenue)|turn(?:ing)? away)\b|\b(?:costing|costs|cost) you\b|\blost (?:revenue|sales|customers|appointments|bookings|leads)\b|\b(?:losing|lose) (?:customers|appointments|bookings|sales|leads|revenue|business)\b/i;
 const NOT_SEEN_RE = /\bI (?:didn[’']t|did not|couldn[’']t|could not) (?:see|find|spot|notice)\b/i;
 /** A remark on the recipient's size or reach ("small businesses like yours", "local shops"): it can read as a slight. */
 const SIZE_REMARK_RE = /\b(small|smaller|little|tiny|modest|local|mom[- ]and[- ]pop)\s+(?:[a-z-]+\s+)?(business(?:es)?|firms?|compan(?:y|ies)|shops?|outfits?|operations?|workshops?|practices?|players?)\b/i;
@@ -91,7 +141,8 @@ function knownTools(): string[] {
  * back.
  */
 export const EMAIL_LENGTH = {
-  first: { hardMin: 25, softMin: 40, softMax: 75, hardMax: 95 },
+  // 45 to 75 words, both included, and nothing outside: 44 and 76 are refused (the limits the writer is given).
+  first: { hardMin: 45, softMin: 45, softMax: 75, hardMax: 75 },
   followUp: { hardMin: 20, softMin: 25, softMax: 60, hardMax: 80 },
   /** The last note of a sequence: two or three sentences. */
   lastNote: { hardMin: 10, softMin: 15, softMax: 40, hardMax: 60 },
@@ -104,8 +155,55 @@ export function lengthFor(step: number) {
   return EMAIL_LENGTH[step === 0 ? "first" : step === 2 ? "lastNote" : step === 9 ? "answer" : "followUp"];
 }
 
+/** The version of the fixed checks in this file: recorded with every result, bumped when a rule changes. */
+export const VALIDATOR_VERSION = "checks-8";
+
+/** Scripts written without spaces between words: there a word is what the language's own segmentation says it is. */
+const NO_SPACE_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+
+/**
+ * The words of a body, counted the way a reader would: the whole authored body, greeting included.
+ * - In a language written with spaces, a word is a run between spaces that holds a letter or a digit
+ *   ("in-home", "24/7" and an email address are one word each; a dash standing alone is none).
+ * - In a language written without them, the platform's segmentation for that language decides.
+ * `certain` is false when such a text had to be counted without segmentation: the length is then not known
+ * well enough to pass on its own, and a person looks at it.
+ */
+export function countWords(body: string, segmenter: typeof Intl.Segmenter | null = typeof Intl !== "undefined" && Intl.Segmenter ? Intl.Segmenter : null): { words: number; certain: boolean } {
+  const text = body.trim();
+  if (!text) return { words: 0, certain: true };
+  if (NO_SPACE_SCRIPT_RE.test(text)) {
+    if (!segmenter) return { words: text.split(/\s+/).length, certain: false };
+    let n = 0;
+    for (const part of new segmenter(undefined, { granularity: "word" }).segment(text)) if (part.isWordLike) n++;
+    return { words: n, certain: true };
+  }
+  return { words: text.split(/\s+/).filter((t) => /[\p{L}\p{N}]/u.test(t)).length, certain: true };
+}
+
 export function wordCount(body: string): number {
-  return body.trim() ? body.trim().split(/\s+/).length : 0;
+  return countWords(body).words;
+}
+
+/**
+ * Where each listed claim sits in the body: the exact text first, then the same words with other white space.
+ * A claim that is not in the body gets no place (and is refused by the checks).
+ */
+export function locateClaims<T extends { text: string }>(body: string, claims: T[]): (T & { start?: number; end?: number })[] {
+  return claims.map((c) => {
+    const text = c.text.trim();
+    let start = text ? body.indexOf(text) : -1;
+    let end = start + text.length;
+    if (start < 0 && text) {
+      const pattern = text.split(/\s+/).map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+");
+      const m = new RegExp(pattern).exec(body);
+      if (m) {
+        start = m.index;
+        end = m.index + m[0].length;
+      }
+    }
+    return start < 0 ? { ...c } : { ...c, start, end };
+  });
 }
 
 /** The first sentence after the greeting line: what the reader sees first. */
@@ -187,7 +285,7 @@ export function checkEmailText(email: EmailText, ctx: CheckContext): DraftIssue[
   if (!subject) block("subject_missing", "The email has no subject.");
   else {
     const subjectWords = subject.split(/\s+/).length;
-    if (subjectWords > 6 || subject.length > 60) warn("subject_long", `The subject is long (${subjectWords} words). Two to five words get opened most.`);
+    if (subjectWords > 5 || subject.length > 45) warn("subject_long", `The subject is long (${subjectWords} words, ${subject.length} characters). Two to four words, read whole on a phone, get opened most.`);
     if (ctx.step === 0) {
       const ad = SUBJECT_ADWORD_RE.exec(subject);
       if (ad) block("subject_adword", `The subject contains "${ad[0]}", which reads like an advert and can land the email in spam.`);
@@ -204,15 +302,22 @@ export function checkEmailText(email: EmailText, ctx: CheckContext): DraftIssue[
   }
 
   // Length
-  const words = wordCount(body);
+  const counted = countWords(body);
+  const words = counted.words;
   const { hardMin, softMin, softMax, hardMax } = lengthFor(ctx.step);
-  if (words < hardMin) block("too_short", `The email is too short (${words} words).`);
-  else if (words > hardMax) block("too_long", `The email is too long (${words} words; aim for ${softMin}-${softMax}).`);
+  if (words < hardMin) block("too_short", `The email is too short (${words} words; ${softMin} to ${softMax} are wanted).`);
+  else if (words > hardMax) block("too_long", `The email is too long (${words} words; ${softMin} to ${softMax} are wanted).`);
   else if (words < softMin || words > softMax) warn("length", `The email has ${words} words (aim for ${softMin}-${softMax}).`);
+  if (!counted.certain) block("length_unknown", "The words of this email could not be counted for its language. Read it and decide yourself.");
 
   // Things that must never go out
   if (PLACEHOLDER_RE.test(body) || PLACEHOLDER_RE.test(subject)) block("placeholder", "The email contains a placeholder that was not filled in.");
   for (const p of BANNED_PHRASES) if (lower.includes(p)) block("stock_phrase", `Contains a stock phrase: "${p}".`);
+  // What no page can show: that they do something in one way only, or that they are losing something.
+  const exclusive = EXCLUSIVE_RE.exec(body);
+  if (exclusive) block("exclusive_claim", `Says the business does something in one way only ("${exclusive[0]}"). A page that mentions one way does not show there is no other.`);
+  const loss = LOSS_RE.exec(body);
+  if (loss) block("unobserved_loss", `Says the business is losing something ("${loss[0]}"). Nothing that was read shows that.`);
   const absence = ABSENCE_RE.exec(body);
   if (absence) block("absence_stated", `States as a fact that the business lacks something ("${absence[0]}"). A website cannot prove that: ask it as a question.`);
   if (NOT_SEEN_RE.test(body)) warn("not_seen", "Mentions something that was not found on their site; make sure it reads as a question, not as a gap.");
@@ -222,6 +327,19 @@ export function checkEmailText(email: EmailText, ctx: CheckContext): DraftIssue[
   const crit = CRITICISM_RE.exec(body);
   if (crit) warn("criticism", `May read as criticism ("${crit[0]}").`);
   if ((body.match(/!/g) ?? []).length > 1) warn("exclamation", "Contains more than one exclamation mark.");
+  const pressure = PRESSURE_RE.exec(body);
+  if (pressure) block("pressure", `Puts pressure on the reader ("${pressure[0]}"). An email to a stranger asks; it never hurries.`);
+  // Read on a phone, by whoever opens the inbox: short sentences, and about them more than about the sender.
+  const all = sentences(body);
+  const longest = all.map((t) => ({ t, n: wordCount(t) })).sort((a, b) => b.n - a.n)[0];
+  if (longest && longest.n > SENTENCE_MAX_WORDS + 6) block("long_sentence", `A sentence has ${longest.n} words ("${longest.t.slice(0, 60)}…"). Nothing over ${SENTENCE_MAX_WORDS} words: split it.`);
+  else if (longest && longest.n > SENTENCE_MAX_WORDS) warn("long_sentence", `A sentence has ${longest.n} words ("${longest.t.slice(0, 60)}…"). Aim for ${SENTENCE_MAX_WORDS} at most.`);
+  if (ctx.step === 0) {
+    const fromSender = all.filter((t) => SENDER_START_RE.test(t.trim())).length;
+    if (fromSender > SENDER_STARTS_MAX) warn("about_sender", `${fromSender} sentences begin with "I" or "We". The email should be about them: two at most.`);
+    // The worked example of the prompt shows a shape; its sentences are not to be sent to anyone.
+    if (similarity(body, FIRST_EMAIL_EXAMPLE) > 0.5) block("copies_example", "Reads almost the same as the example the writer was shown: write it for this company.");
+  }
   if (ctx.step === 0) {
     // One small ask: a single question that can be answered in a word, and no call to agree to.
     const questions = (body.match(/\?/g) ?? []).length;
@@ -261,9 +379,11 @@ export function checkEmailText(email: EmailText, ctx: CheckContext): DraftIssue[
   // Claims: each one must point at something in the evidence pack and appear in the text.
   const refs = new Set([...ctx.pack.verified.map((v) => v.ref), ...ctx.pack.notSeen.map((v) => v.ref)]);
   const normBody = norm(body);
-  for (const c of email.claims) {
+  const placed = locateClaims(body, email.claims);
+  for (const c of placed) {
     if (!c.factKeys.some((k) => refs.has(k))) block("claim_unsupported", `A statement about the business cites nothing from the research: "${c.text.slice(0, 90)}".`);
-    if (!normBody.includes(norm(c.text))) warn("claim_text", `A listed claim is not in the email text: "${c.text.slice(0, 80)}".`);
+    // A claim that cannot be pointed at in the text cannot be checked against it.
+    if (c.start === undefined && !normBody.includes(norm(c.text))) block("claim_text", `A listed claim is not in the email text: "${c.text.slice(0, 80)}".`);
   }
 
   // Sameness within the batch, one remark per other email: the same opening, a body that is mostly the same,

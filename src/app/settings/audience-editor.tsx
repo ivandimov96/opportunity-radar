@@ -8,7 +8,8 @@
 import { useEffect, useRef, useState } from "react";
 import { KIND_MAX_CHARS, MAX_KINDS, tidyKind } from "@/lib/profile-rules";
 import { Icon } from "@/components/icons";
-import { BUSINESS_KIND_GROUPS, matchBusinessKinds } from "@/lib/business-kinds";
+import { matchBusinessKinds } from "@/lib/business-kinds";
+import { KindPicker } from "./kind-picker";
 import { distanceChoices, distanceText, nearestChoiceKm } from "@/lib/distance";
 
 interface Place {
@@ -168,7 +169,6 @@ export function AudienceEditor({ initial, countries }: { initial: { kinds: strin
   const [needsWebsite, setNeedsWebsite] = useState(initial.needsWebsite);
   const [needsPhone, setNeedsPhone] = useState(initial.needsPhone);
   const [exclude, setExclude] = useState(initial.exclude);
-  const [group, setGroup] = useState(BUSINESS_KIND_GROUPS[0].key);
   const [regions, setRegions] = useState<Record<string, Regions>>({});
 
   // The regions of each country in use, fetched once per country.
@@ -205,7 +205,6 @@ export function AudienceEditor({ initial, countries }: { initial: { kinds: strin
   const countryLabel = (code: string) => countries.find((c) => c.code === code)?.name ?? code;
   const regionLabel = (p: Row) => (regions[p.country] ?? []).find((x) => x.code === p.region)?.name ?? p.region;
   const setPlace = (i: number, patch: Partial<Row>) => setPlaces((cur) => cur.map((p, j) => (j === i ? { ...p, ...patch } : p)));
-  const shownGroup = BUSINESS_KIND_GROUPS.find((g) => g.key === group) ?? BUSINESS_KIND_GROUPS[0];
 
   return (
     <div ref={root} className="space-y-6">
@@ -221,30 +220,7 @@ export function AudienceEditor({ initial, countries }: { initial: { kinds: strin
           </label>
           {!kinds.length && <span className="rounded-full bg-warn-soft text-warn text-[0.7rem] font-semibold px-1.5 leading-5">Required</span>}
         </div>
-        <Tags id="targetKindsInput" values={kinds} onChange={setKinds} placeholder="Type a kind and press Enter, for example sign makers" suggest />
-        <details className="mt-2.5">
-          <summary className="disclosure text-xs text-ink-muted">Pick from a list of ideas</summary>
-          <div className="mt-2.5">
-            <div className="flex flex-wrap gap-1 mb-2.5" role="tablist" aria-label="Fields">
-              {BUSINESS_KIND_GROUPS.map((g) => (
-                <button key={g.key} type="button" role="tab" aria-selected={g.key === shownGroup.key} onClick={() => setGroup(g.key)} className={`px-2.5 h-8 rounded-[var(--radius-sm)] text-xs font-semibold ${g.key === shownGroup.key ? "bg-surface-3 text-ink" : "text-ink-muted hover:bg-surface-2"}`}>
-                  {g.label}
-                </button>
-              ))}
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {shownGroup.kinds.map((k) => {
-                const label = k.label.toLowerCase();
-                const on = kinds.some((x) => same(x, label));
-                return (
-                  <button key={k.label} type="button" className={`chip ${on ? "chip-active" : ""}`} onClick={() => setKinds(on ? kinds.filter((x) => !same(x, label)) : [...kinds, label])}>
-                    {k.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </details>
+        <KindPicker id="targetKindsInput" values={kinds} onChange={setKinds} />
       </div>
 
       <div>

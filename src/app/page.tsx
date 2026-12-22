@@ -109,7 +109,6 @@ export default async function DashboardPage({ searchParams }: { searchParams: Pr
 
   /** Money for the figures: dollars with cents, or whole dollars for a budget. */
   const money = (n: number, digits = 2) => `$${n.toFixed(digits)}`;
-  const top = waiting[0] ?? null;
   /** The dashboard shows the most pressing few; the whole list has its own page. */
   const TODO_ON_DASHBOARD = 5;
   const todoTotal = todo.length;

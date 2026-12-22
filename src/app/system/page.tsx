@@ -1,3 +1,5 @@
+import { listUnresolved } from "@/lib/spend/ledger";
+import { resolveSpendAction } from "@/app/actions";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { workspaceId } from "@/lib/workspace";
@@ -5,7 +7,7 @@ import { FIRST_WORKSPACE_ID } from "@/db/schema";
 import { PROVIDER_LABEL } from "@/lib/discovery";
 import { recentJobs, sourceHealth } from "@/lib/queries";
 import { jobCounts } from "@/lib/jobs/queue";
-import { workerStatus } from "@/lib/jobs/worker";
+import { queueHealth, workerStatus } from "@/lib/jobs/queue";
 import { creditUsage, firecrawlInFlight } from "@/lib/research/firecrawl";
 import { creditsUsedThisMonth } from "@/lib/research/stored";
 import { getConfig, integrationStatus } from "@/lib/config";
@@ -22,7 +24,11 @@ export default async function SystemPage() {
   if ((await workspaceId()) !== FIRST_WORKSPACE_ID) notFound();
   const cfg = getConfig();
   const [jobsRows, counts, health, usage, account] = await Promise.all([recentJobs(60), jobCounts(), sourceHealth(), creditsUsedThisMonth(), creditUsage()]);
-  const worker = workerStatus();
+  const worker = await workerStatus();
+  const queue = await queueHealth();
+  const waited = queue.oldestWaitingSeconds;
+  const waitedText = waited < 90 ? `${waited} s` : waited < 5400 ? `${Math.round(waited / 60)} min` : `${Math.round(waited / 3600)} h`;
+  const unresolved = await listUnresolved();
   const integ = integrationStatus();
   const active = jobsRows.some((j) => j.status === "running" || j.status === "queued");
   const byStatus = (st: string) => counts.filter((c) => c.status === st).reduce((a, c) => a + c.n, 0);
@@ -35,7 +41,7 @@ export default async function SystemPage() {
       />
       <div className="grid md:grid-cols-4 gap-3 mb-5">
         {[
-          { k: "Worker", v: worker.running ? `running · ${worker.active} active` : cfg.serverless ? "serverless (on demand)" : "stopped", tone: worker.running || cfg.serverless ? "ok" : "warn" },
+          { k: "Worker", v: worker.running ? `running · ${worker.active} active` : "not running", tone: worker.running ? "ok" : "warn" },
           { k: "Queued", v: String(byStatus("queued")), tone: "neutral" },
           { k: "Running", v: String(byStatus("running")), tone: "accent" },
           { k: "Failed", v: String(byStatus("failed")), tone: byStatus("failed") ? "bad" : "neutral" },
@@ -52,6 +58,69 @@ export default async function SystemPage() {
       </div>
 
       <div className="grid xl:grid-cols-[1fr_380px] gap-5 items-start">
+        {unresolved.length > 0 && (
+          <Card title="Costs to decide" description="A paid request went out and no answer came back, so nobody knows whether it was charged. Its highest possible cost stays set aside against the budget until you say which it was. Your provider's own usage page shows it.">
+            <ul className="divide-y divide-line">
+              {unresolved.map((u) => (
+                <li key={u.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-sm">
+                  <div className="min-w-0">
+                    <div className="font-medium">
+                      {u.kind === "ai" ? `AI call, up to $${(u.reserved / 1_000_000).toFixed(3)}` : `${u.kind === "search" ? "Search" : "Website reading"}, up to ${u.reserved} credit${u.reserved === 1 ? "" : "s"}`}
+                      <span className="font-normal text-ink-muted"> · {u.provider}{u.model ? ` · ${u.model}` : ""} · {u.createdAt.slice(0, 16).replace("T", " ")} UTC</span>
+                    </div>
+                    {u.note && <div className="text-xs text-ink-muted break-words">{u.note}</div>}
+                  </div>
+                  <form action={resolveSpendAction} className="flex items-center gap-2">
+                    <input type="hidden" name="id" value={u.id} />
+                    <button className="btn btn-sm" name="outcome" value="charged">
+                      It was charged
+                    </button>
+                    <button className="btn btn-sm" name="outcome" value="not_charged">
+                      It was not charged
+                    </button>
+                  </form>
+                </li>
+              ))}
+            </ul>
+          </Card>
+        )}
+        <Card title="Queue" description="Over every workspace. A job that has been due for minutes means the worker is down or has too little room; a kind of job that fails or needs several tries points at its provider." className="mb-5">
+          <dl className="grid sm:grid-cols-4 gap-3 text-sm" data-queue-health>
+            {[
+              { k: "Due and not started", v: String(queue.waiting) },
+              { k: "Oldest has waited", v: queue.waiting ? waitedText : "nothing waits" },
+              { k: "Waiting for another try", v: String(queue.backingOff) },
+              { k: "Running", v: String(queue.running) },
+            ].map((x) => (
+              <div key={x.k}>
+                <dt className="text-xs text-ink-muted">{x.k}</dt>
+                <dd className="font-semibold mt-0.5">{x.v}</dd>
+              </div>
+            ))}
+          </dl>
+          {queue.lastDay.length > 0 && (
+            <table className="w-full text-sm mt-4">
+              <thead>
+                <tr className="text-left text-xs text-ink-muted">
+                  <th className="font-medium py-1">Last 24 hours</th>
+                  <th className="font-medium py-1">Finished</th>
+                  <th className="font-medium py-1">Failed</th>
+                  <th className="font-medium py-1">Needed more than one try</th>
+                </tr>
+              </thead>
+              <tbody>
+                {queue.lastDay.map((r) => (
+                  <tr key={r.type} className="border-t border-line">
+                    <td className="py-1.5">{r.type.replace(/_/g, " ")}</td>
+                    <td className="py-1.5">{r.finished}</td>
+                    <td className="py-1.5">{r.failed ? `${r.failed} (${Math.round((r.failed / r.finished) * 100)}%)` : "0"}</td>
+                    <td className="py-1.5">{r.retried}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </Card>
         <Card title="Recent jobs" description="Newest first. Failed jobs can be retried; queued ones canceled. A hung job is abandoned after its time limit and shows why." padded={false}>
           {jobsRows.length === 0 ? (
             <TableEmpty icon="bolt" title="No jobs yet" description="Jobs appear when you run a search or investigate a business." />
@@ -125,7 +194,7 @@ export default async function SystemPage() {
               <Badge tone={cfg.appEnv === "production" ? "ok" : "warn"} dot>
                 {APP_ENV_LABEL[cfg.appEnv]}
               </Badge>
-              <span className="text-ink-muted truncate">{cfg.TURSO_DATABASE_URL ? "hosted database" : `local file ${cfg.DATABASE_PATH}`}</span>
+              <span className="text-ink-muted truncate">{cfg.databaseHosted ? "hosted PostgreSQL database" : "PostgreSQL on this computer"}</span>
             </div>
             {cfg.envWarnings.length > 0 ? (
               <ul className="mt-3 space-y-2 text-xs text-ink-muted leading-relaxed">

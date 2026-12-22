@@ -1,21 +1,24 @@
 /**
- * Accounts and sessions. Passwords are hashed with scrypt and a random salt;
- * a session is a row in `sessions` and a signed, http-only cookie. Nothing
- * here ever returns or logs a password or a hash.
+ * Who is signed in, and what they may open. Signing in itself (passwords, sessions, Google, Microsoft, the
+ * links sent by email) is Better Auth's (./better.ts, decision D79); this file is the application's side of
+ * it: the questions pages and actions ask, in the application's own terms.
+ *
+ * Nothing here returns or logs a password, a hash or a session token.
  */
-import { randomBytes, scrypt as scryptCb, timingSafeEqual } from "node:crypto";
-import { promisify } from "node:util";
-import { and, eq, gt, lt, ne } from "drizzle-orm";
-import { cookies } from "next/headers";
-import { redirect } from "next/navigation";
-import { getDb } from "@/db/client";
-import { FIRST_WORKSPACE_ID, sessions, users, workspaces, settings } from "@/db/schema";
-import { newId, nowIso } from "@/lib/ids";
-import { SESSION_COOKIE, WELCOME_COOKIE, WELCOME_SECONDS, makeToken, readToken, type Role } from "./token";
+import { eq } from "drizzle-orm";
+import { cookies, headers } from "next/headers";
+import { redirect, unstable_rethrow } from "next/navigation";
+import { firstRow } from "@/db/client";
+import { authDb } from "./db";
+import { runUnscoped } from "@/db/scope";
+import { authAccounts, users } from "@/db/schema";
+import { nowIso } from "@/lib/ids";
 import { accountEmailsOn } from "./account-emails";
+import { markOnboardingPending, onboardingPending, roleForSignup, signupsOpen, workspaceForNewUser, type Role } from "./accounts";
+import { getAuth, willBeMadeOnPurpose } from "./better";
+import { WELCOME_COOKIE, WELCOME_SECONDS } from "./token";
 
-const scrypt = promisify(scryptCb) as (password: string, salt: Buffer, keylen: number) => Promise<Buffer>;
-const SESSION_DAYS = 30;
+export { markOnboardingPending, roleForSignup, signupsOpen, workspaceForNewUser, type Role };
 
 export interface SessionUser {
   id: string;
@@ -28,48 +31,41 @@ export interface SessionUser {
   emailVerifiedAt?: string | null;
 }
 
-/**
- * The workspace a new account gets. The first account ever takes the first
- * workspace (which holds whatever existed before accounts); every later
- * account gets a new, empty one of its own.
- */
-export async function workspaceForNewUser(first: boolean, name: string): Promise<string> {
-  const db = await getDb();
-  const id = first ? FIRST_WORKSPACE_ID : newId();
-  // The first workspace is the product's own (no plan limits); everyone after it starts on the trial.
-  await db.insert(workspaces).values({ id, name: name ? `${name}'s workspace` : "", plan: first ? "owner" : "trial", createdAt: nowIso() }).onConflictDoNothing().run();
-  return id;
+type AuthUser = { id: string; email: string; name: string; emailVerified: boolean; updatedAt?: Date | string; workspaceId?: string | null; role?: string | null };
+const iso = (d: Date | string | undefined) => (d instanceof Date ? d.toISOString() : typeof d === "string" ? d : nowIso());
+const toSessionUser = (u: AuthUser): SessionUser => ({ id: u.id, email: u.email, name: u.name, role: u.role === "owner" ? "owner" : "member", workspaceId: String(u.workspaceId ?? ""), emailVerifiedAt: u.emailVerified ? iso(u.updatedAt) : null });
+
+/** The cookies of the request being answered, as headers; empty outside a request (a script, a job, a test). */
+async function requestHeaders(): Promise<Headers> {
+  try {
+    const h = await headers();
+    const cookie = typeof h?.get === "function" ? h.get("cookie") : null;
+    if (cookie) return new Headers({ cookie });
+    // Where only the cookie jar is at hand.
+    const jar = await cookies();
+    const all = typeof jar?.getAll === "function" ? jar.getAll() : [];
+    return new Headers(all.length ? { cookie: all.map((c) => `${c.name}=${c.value}`).join("; ") } : {});
+  } catch (err) {
+    unstable_rethrow(err); // the framework's own signals (a page that must render per request) pass through
+    return new Headers();
+  }
 }
 
-/** Marks a workspace as new: its owner is taken through the first-run setup before the app opens (see src/app/setup). */
-/**
- * Whether someone who signs up gets to work straight away. Open (the default): every new account owns a
- * workspace of its own, on the trial plan, and starts with the first-run setup. SIGNUP_MODE=waitlist keeps
- * new accounts on the welcome page until they are opened by hand.
- */
-export const signupsOpen = () => process.env.SIGNUP_MODE?.trim().toLowerCase() !== "waitlist";
-/** The role of an account someone creates for themselves. The very first account always owns the first workspace. */
-export const roleForSignup = (first: boolean): Role => (first || signupsOpen() ? "owner" : "member");
+/** What goes wrong inside Better Auth, in the words its API uses (never shown to a person as they are). */
+const codeOf = (err: unknown): string => String((err as { body?: { code?: string } } | null)?.body?.code ?? "");
 
-/** Where someone goes right after signing in: the waiting page, the first-run setup still ahead of them, or `next`. */
+/** Where someone goes right after signing in: the waiting page, the address still to confirm, the first-run setup still ahead of them, or `next`. */
+export async function landingAfterSignIn(user: SessionUser, next = "/"): Promise<string> {
+  if (user.role !== "owner") return "/welcome";
+  if (mustConfirmEmail(user)) return "/verify-email";
+  return (await onboardingPending(user.workspaceId)) ? "/setup" : next;
+}
+
 /**
  * Whether the person still has to confirm their address before the app opens: asked only while the product
  * sends its own emails, and only of an account that was looked up and found unconfirmed.
  */
 export const mustConfirmEmail = (user: SessionUser) => accountEmailsOn() && user.emailVerifiedAt === null;
-
-export async function landingAfterSignIn(user: SessionUser, next = "/"): Promise<string> {
-  if (user.role !== "owner") return "/welcome";
-  if (mustConfirmEmail(user)) return "/verify-email";
-  const db = await getDb();
-  const row = await db.select({ value: settings.value }).from(settings).where(and(eq(settings.workspaceId, user.workspaceId), eq(settings.key, "state:onboarding"))).get();
-  return row?.value === "pending" ? "/setup" : next;
-}
-
-export async function markOnboardingPending(workspaceId: string): Promise<void> {
-  const db = await getDb();
-  await db.insert(settings).values({ workspaceId, key: "state:onboarding", value: "pending", updatedAt: nowIso() }).onConflictDoNothing().run();
-}
 
 export const normalizeEmail = (email: string) => email.trim().toLowerCase();
 export const isEmail = (email: string) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email) && email.length <= 254;
@@ -81,91 +77,97 @@ export function passwordProblem(password: string): string | null {
   return null;
 }
 
-export async function hashPassword(password: string): Promise<string> {
-  const salt = randomBytes(16);
-  const hash = await scrypt(password, salt, 64);
-  return `scrypt$${salt.toString("base64")}$${hash.toString("base64")}`;
-}
-
-export async function verifyPassword(password: string, stored: string): Promise<boolean> {
-  const [scheme, saltB64, hashB64] = stored.split("$");
-  if (scheme !== "scrypt" || !saltB64 || !hashB64) return false;
-  const expected = Buffer.from(hashB64, "base64");
-  const actual = await scrypt(password, Buffer.from(saltB64, "base64"), expected.length);
-  return actual.length === expected.length && timingSafeEqual(actual, expected);
-}
-
-/** Creates an account. The very first account owns the first workspace; a later one owns a new workspace of its own (or waits for one, see `signupsOpen`). */
+/**
+ * Creates an account with a password. The very first account owns the first workspace; a later one owns a new
+ * workspace of its own (or waits for one, see `signupsOpen`). In a request it is also signed in.
+ * `role`: an account made on purpose (a script, a test) names its role and skips the first-run setup.
+ */
 export async function createUser(input: { email: string; password: string; name?: string; role?: Role }): Promise<{ ok: true; user: SessionUser } | { ok: false; error: string }> {
   const email = normalizeEmail(input.email);
   if (!isEmail(email)) return { ok: false, error: "That does not look like an email address." };
   const problem = passwordProblem(input.password);
   if (problem) return { ok: false, error: problem };
-  const db = await getDb();
-  if (await db.select({ id: users.id }).from(users).where(eq(users.email, email)).get()) return { ok: false, error: "An account with this email already exists. Sign in instead." };
-  const first = !(await db.select({ id: users.id }).from(users).limit(1).get());
-  const name = (input.name ?? "").trim().slice(0, 80);
-  const role = input.role ?? roleForSignup(first);
-  // An owner made on purpose after the first account (from the command line) shares the first workspace;
-  // someone who signed up themselves gets a workspace of their own.
-  // The very first account and one made on purpose (from the command line) are trusted; someone who signs up confirms their address.
-  const user: SessionUser = { id: newId(), email, name, role, workspaceId: await workspaceForNewUser(first || input.role === "owner", name), emailVerifiedAt: first || input.role ? nowIso() : null };
-  await db.insert(users).values({ ...user, passwordHash: await hashPassword(input.password), createdAt: nowIso() }).run();
-  // Someone who signed up themselves is new to the product: their workspace starts with the first-run setup.
-  // (An account made from the command line or a test, with its role given, does not.)
-  if (!input.role) await markOnboardingPending(user.workspaceId);
-  return { ok: true, user };
+  const db = authDb();
+  if (await runUnscoped(() => db.select({ id: users.id }).from(users).where(eq(users.email, email)).then(firstRow))) return { ok: false, error: "An account with this email already exists. Sign in instead." };
+  if (input.role) willBeMadeOnPurpose(email, input.role);
+  try {
+    const res = await getAuth().api.signUpEmail({ body: { email, password: input.password, name: (input.name ?? "").trim().slice(0, 80) }, headers: await requestHeaders() });
+    return { ok: true, user: toSessionUser(res.user as AuthUser) };
+  } catch (err) {
+    unstable_rethrow(err);
+    if (/USER_ALREADY_EXISTS/.test(codeOf(err))) return { ok: false, error: "An account with this email already exists. Sign in instead." };
+    console.warn("[auth] an account could not be created:", codeOf(err) || (err instanceof Error ? err.message : err));
+    return { ok: false, error: "The account could not be created just now. Try again in a moment." };
+  }
 }
 
-/** The user for an email and password, or null. Takes the same time whether or not the email exists. */
+/**
+ * Signs in with an email and a password: the user, or null. The answer is the same for a wrong password and
+ * for an address without an account. In a request the session cookie is set.
+ */
 export async function checkLogin(emailRaw: string, password: string): Promise<SessionUser | null> {
-  const db = await getDb();
-  const row = await db.select().from(users).where(eq(users.email, normalizeEmail(emailRaw))).get();
-  const ok = await verifyPassword(password, row?.passwordHash ?? "scrypt$AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==");
-  if (!row || !ok) return null;
-  return { id: row.id, email: row.email, name: row.name, role: row.role === "owner" ? "owner" : "member", workspaceId: row.workspaceId, emailVerifiedAt: row.emailVerifiedAt };
+  try {
+    const res = await getAuth().api.signInEmail({ body: { email: normalizeEmail(emailRaw), password }, headers: await requestHeaders() });
+    return toSessionUser(res.user as AuthUser);
+  } catch (err) {
+    unstable_rethrow(err);
+    return null;
+  }
 }
 
+/**
+ * Right after signing in or up (the session itself was made by Better Auth): notes the moment, and lets the
+ * page they land on greet them once with the radar (see src/app/loading.tsx). It says nothing about who they are.
+ */
 export async function startSession(user: SessionUser): Promise<void> {
-  const db = await getDb();
-  const id = newId();
-  const expires = new Date(Date.now() + SESSION_DAYS * 86_400_000);
-  await db.batch([
-    db.delete(sessions).where(lt(sessions.expiresAt, nowIso())),
-    db.insert(sessions).values({ id, userId: user.id, createdAt: nowIso(), expiresAt: expires.toISOString() }),
-    db.update(users).set({ lastLoginAt: nowIso() }).where(eq(users.id, user.id)),
-  ]);
-  const jar = await cookies();
-  jar.set(SESSION_COOKIE, await makeToken(id, user.role), { httpOnly: true, sameSite: "lax", secure: process.env.NODE_ENV === "production", path: "/", expires });
-  // Just arrived: the page they land on shows the radar once (see src/app/loading.tsx). It says nothing about who they are.
-  jar.set(WELCOME_COOKIE, "1", { httpOnly: true, sameSite: "lax", secure: process.env.NODE_ENV === "production", path: "/", maxAge: WELCOME_SECONDS });
+  const db = authDb();
+  await runUnscoped(() => db.update(users).set({ lastLoginAt: nowIso() }).where(eq(users.id, user.id)));
+  try {
+    (await cookies()).set(WELCOME_COOKIE, "1", { httpOnly: true, sameSite: "lax", secure: process.env.NODE_ENV === "production", path: "/", maxAge: WELCOME_SECONDS });
+  } catch (err) {
+    unstable_rethrow(err); // outside a request there is no browser to greet
+  }
 }
 
 export async function endSession(): Promise<void> {
-  const jar = await cookies();
-  const token = await readToken(jar.get(SESSION_COOKIE)?.value);
-  if (token) await (await getDb()).delete(sessions).where(eq(sessions.id, token.sessionId)).run();
-  jar.delete(SESSION_COOKIE);
+  try {
+    await getAuth().api.signOut({ headers: await requestHeaders() });
+  } catch (err) {
+    unstable_rethrow(err); // already signed out is signed out
+  }
 }
 
 /** Who is signed in on this request, checked against the database; null when nobody is. */
 export async function currentUser(): Promise<SessionUser | null> {
-  const token = await readToken((await cookies()).get(SESSION_COOKIE)?.value);
-  if (!token) return null;
-  const db = await getDb();
-  const row = await db
-    .select({ id: users.id, email: users.email, name: users.name, role: users.role, workspaceId: users.workspaceId, emailVerifiedAt: users.emailVerifiedAt })
-    .from(sessions)
-    .innerJoin(users, eq(users.id, sessions.userId))
-    .where(and(eq(sessions.id, token.sessionId), gt(sessions.expiresAt, nowIso())))
-    .get();
-  return row ? { ...row, role: row.role === "owner" ? "owner" : "member" } : null;
+  const h = await requestHeaders();
+  if (!h.get("cookie")) return null;
+  try {
+    const session = await getAuth().api.getSession({ headers: h });
+    return session ? toSessionUser(session.user as AuthUser) : null;
+  } catch (err) {
+    unstable_rethrow(err);
+    return null;
+  }
+}
+
+/** The same, for the request guard, which has the request itself in hand (src/proxy.ts). */
+export async function userOfRequest(requestHeadersGiven: Headers): Promise<SessionUser | null> {
+  const cookie = requestHeadersGiven.get("cookie");
+  if (!cookie) return null;
+  try {
+    const session = await getAuth().api.getSession({ headers: new Headers({ cookie }) });
+    return session ? toSessionUser(session.user as AuthUser) : null;
+  } catch {
+    return null;
+  }
 }
 
 /** How an account signs in: with a password of its own, or through Google or Microsoft. */
 export async function signInMethod(userId: string): Promise<"password" | "google" | "microsoft"> {
-  const row = await (await getDb()).select({ hash: users.passwordHash }).from(users).where(eq(users.id, userId)).get();
-  return row?.hash === "google" ? "google" : row?.hash.startsWith("microsoft:") ? "microsoft" : "password";
+  const db = authDb();
+  const rows = await runUnscoped(() => db.select({ provider: authAccounts.providerId }).from(authAccounts).where(eq(authAccounts.userId, userId)));
+  if (rows.some((r) => r.provider === "credential")) return "password";
+  return rows.some((r) => r.provider === "microsoft") ? "microsoft" : rows.some((r) => r.provider === "google") ? "google" : "password";
 }
 
 /**
@@ -173,15 +175,18 @@ export async function signInMethod(userId: string): Promise<"password" | "google
  * account ends; the one asking stays signed in.
  */
 export async function changePassword(user: SessionUser, current: string, next: string): Promise<string | null> {
-  if (!(await checkLogin(user.email, current))) return "The current password is not right.";
   const problem = passwordProblem(next);
   if (problem) return problem;
   if (current === next) return "Choose a password that is different from the current one.";
-  const db = await getDb();
-  const token = await readToken((await cookies()).get(SESSION_COOKIE)?.value);
-  await db.update(users).set({ passwordHash: await hashPassword(next) }).where(eq(users.id, user.id)).run();
-  await db.delete(sessions).where(and(eq(sessions.userId, user.id), ne(sessions.id, token?.sessionId ?? ""))).run();
-  return null;
+  try {
+    await getAuth().api.changePassword({ body: { currentPassword: current, newPassword: next, revokeOtherSessions: true }, headers: await requestHeaders() });
+    return null;
+  } catch (err) {
+    unstable_rethrow(err);
+    if (/INVALID_PASSWORD|CREDENTIAL_ACCOUNT_NOT_FOUND/.test(codeOf(err))) return "The current password is not right.";
+    console.warn(`[auth] the password of ${user.id} could not be changed:`, codeOf(err) || (err instanceof Error ? err.message : err));
+    return "The password could not be changed just now. Try again in a moment.";
+  }
 }
 
 /** For everything that touches the workspace: the signed-in owner, or a redirect to the sign-in page. */

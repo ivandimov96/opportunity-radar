@@ -77,7 +77,7 @@ export function ProfessionPicker() {
     setByHand((cur) => ({ ...cur, [name]: false }));
   };
 
-  // The boxes are rewritten whenever the ticks change.
+  // The boxes are rewritten whenever the ticks change, and only then: `put` is new on every draw and is not watched.
   useEffect(() => {
     if (picked) put("offer", offerText(picked, services));
     // eslint-disable-next-line react-hooks/exhaustive-deps

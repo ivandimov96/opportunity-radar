@@ -115,14 +115,22 @@ function Part({ icon, tone, title, children, id }: { icon: React.ComponentProps<
   );
 }
 
-export function SearchForm(props: { profile: { /** The kinds of business the operator sells to. */ kinds: string[]; /** What the profile still lacks for searching, in plain words. */ missing: string[]; /** The town the operator sells around, as the place list knows it: where the first search starts. */ home?: Suggestion | null }; playbooks: PlaybookOption[]; source: SourceState; countries: Country[]; initialRegions: Region[]; cost: SearchCostBasis; /** A customer's plan and what is left of it this month; null for the product's own workspace, which sees costs instead. */ plan?: PlanRoom | null; aiEnabled: boolean; firecrawlEnabled: boolean; defaults: RawSearchValues; allowedCountries: string[]; past: PastSearch[] }) {
+/** One thing the operator sells, as the search form shows it. */
+export interface OfferOption {
+  id: string;
+  name: string;
+  /** The first words of its description, so the choice is recognisable. */
+  summary: string;
+}
+
+export function SearchForm(props: { profile: { /** The kinds of business the operator sells to. */ kinds: string[]; /** What the profile still lacks for searching, in plain words. */ missing: string[]; /** The town the operator sells around, as the place list knows it: where the first search starts. */ home?: Suggestion | null }; playbooks: PlaybookOption[]; source: SourceState; countries: Country[]; initialRegions: Region[]; cost: SearchCostBasis; /** A customer's plan and what is left of it this month; null for the product's own workspace, which sees costs instead. */ plan?: PlanRoom | null; aiEnabled: boolean; firecrawlEnabled: boolean; defaults: RawSearchValues; allowedCountries: string[]; past: PastSearch[]; /** What the operator sells: the main offer first. A search is for one of them. */ offers: OfferOption[] }) {
   const [state, action, pending] = useActionState<CreateSearchState, FormData>(createSearch, null);
   // Remount the fields whenever the server returns a new state so every input re-initializes from the submitted values.
   const key = state ? JSON.stringify(state.values) : "initial";
   return <SearchFields key={key} {...props} state={state} action={action} pending={pending} />;
 }
 
-function SearchFields({ profile, playbooks, source, countries, initialRegions, cost, plan = null, aiEnabled, firecrawlEnabled, defaults, allowedCountries, past, state, action, pending }: { profile: { /** The kinds of business the operator sells to. */ kinds: string[]; /** What the profile still lacks for searching, in plain words. */ missing: string[]; /** The town the operator sells around, as the place list knows it: where the first search starts. */ home?: Suggestion | null }; playbooks: PlaybookOption[]; source: SourceState; countries: Country[]; initialRegions: Region[]; cost: SearchCostBasis; /** A customer's plan and what is left of it this month; null for the product's own workspace, which sees costs instead. */ plan?: PlanRoom | null; aiEnabled: boolean; firecrawlEnabled: boolean; defaults: RawSearchValues; allowedCountries: string[]; past: PastSearch[]; state: CreateSearchState; action: (fd: FormData) => void; pending: boolean }) {
+function SearchFields({ profile, playbooks, source, countries, initialRegions, cost, plan = null, aiEnabled, firecrawlEnabled, defaults, allowedCountries, past, offers, state, action, pending }: { offers: OfferOption[]; profile: { /** The kinds of business the operator sells to. */ kinds: string[]; /** What the profile still lacks for searching, in plain words. */ missing: string[]; /** The town the operator sells around, as the place list knows it: where the first search starts. */ home?: Suggestion | null }; playbooks: PlaybookOption[]; source: SourceState; countries: Country[]; initialRegions: Region[]; cost: SearchCostBasis; /** A customer's plan and what is left of it this month; null for the product's own workspace, which sees costs instead. */ plan?: PlanRoom | null; aiEnabled: boolean; firecrawlEnabled: boolean; defaults: RawSearchValues; allowedCountries: string[]; past: PastSearch[]; state: CreateSearchState; action: (fd: FormData) => void; pending: boolean }) {
   const v = state?.values ?? defaults;
   const errors = state?.errors ?? {};
   const [industry, setIndustry] = useState(v.industry);
@@ -144,6 +152,7 @@ function SearchFields({ profile, playbooks, source, countries, initialRegions, c
   const [more, setMore] = useState<Suggestion[]>([]);
   const [minReviews, setMinReviews] = useState(v.minReviews);
   const [minRating, setMinRating] = useState(v.minRating);
+  const [offerId, setOfferId] = useState(offers.some((o) => o.id === v.offerId) ? v.offerId : (offers[0]?.id ?? "main"));
   const [autoInvestigate, setAutoInvestigate] = useState(v.autoInvestigate);
   const [autoSave, setAutoSave] = useState(v.autoSave);
   // The number is chosen from the cards (one per page of listings): an earlier value in between moves up to the next card.
@@ -229,7 +238,6 @@ function SearchFields({ profile, playbooks, source, countries, initialRegions, c
   const toggleSegment = (k: string) => setSegments((cur) => (cur.includes(k) ? cur.filter((x) => x !== k) : [...cur, k]));
 
   const queries = preset ? Math.max(1, segments.length) : customCategory.trim() ? 1 : 0;
-  const perSearch = Math.max(1, queries) * cost.maxPages * cost.listingsPerPage;
   const research = autoSave && autoInvestigate;
   // The extra cities, without the main one: each is a search of its own.
   const extras = more.filter((p) => p.name.toLowerCase() !== city.trim().toLowerCase());
@@ -628,6 +636,37 @@ function SearchFields({ profile, playbooks, source, countries, initialRegions, c
                   ))}
                   <input type="hidden" name="minRating" value={minRating} />
                 </div>
+              </Field>
+            </div>
+          </Part>
+
+          <Part icon="mail" tone="var(--accent)" title="What you are selling to them">
+            {offers.length > 1 ? (
+              <Field label="This search is for" htmlFor="offerId" error={errors.offerId}>
+                <select id="offerId" name="offerId" className="select" value={offerId} onChange={(e) => setOfferId(e.target.value)}>
+                  {offers.map((o) => (
+                    <option key={o.id} value={o.id}>
+                      {o.name}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-xs text-ink-muted mt-1.5 leading-relaxed">{offers.find((o) => o.id === offerId)?.summary}</p>
+              </Field>
+            ) : (
+              <>
+                <input type="hidden" name="offerId" value={offers[0]?.id ?? "main"} />
+                <p className="text-sm text-ink-muted leading-relaxed">
+                  {offers[0]?.summary ? <span className="text-ink">{offers[0].summary}</span> : "You have not said what you offer yet."}{" "}
+                  <a className="link" href="/settings?tab=sender&step=offer">
+                    {offers[0]?.summary ? "Sell something else too? Add another offer" : "Say what you offer"}
+                  </a>
+                </p>
+              </>
+            )}
+            <div className="mt-5 pt-5 border-t border-line">
+              <Field label="What should the research look for?" htmlFor="lookFor" optional error={errors.lookFor}>
+                <textarea id="lookFor" name="lookFor" className="textarea" rows={2} maxLength={300} defaultValue={v.lookFor} placeholder="Practices that still take bookings by phone only. Websites that have not been updated for years." />
+                <p className="text-xs text-ink-muted mt-1.5 leading-relaxed">In your own words, what would make one of these businesses a good one to write to. Each website is checked for it, and the email starts from what was found.</p>
               </Field>
             </div>
           </Part>

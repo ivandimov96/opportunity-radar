@@ -10,12 +10,13 @@ import type { DraftIssue, DraftValidation } from "@/db/schema";
 import { getConfig } from "@/lib/config";
 import { nowIso } from "@/lib/ids";
 import { renderEvidencePack, type EvidencePack } from "@/lib/outreach/evidence";
-import { capitalizeSubject, checkEmailText, hasBlock, introLine, openingLine, stripSignoff, subjectIsClean, type EmailText } from "@/lib/outreach/validate";
-import { callStructured } from "./client";
-import { CHECK_BACK_SYSTEM, CHECK_SYSTEM, FOLLOWUP_SYSTEM, LAST_NOTE_SYSTEM, OUTREACH_SYSTEM, SUBJECTS_SYSTEM } from "./prompts";
+import { VALIDATOR_VERSION, capitalizeSubject, checkEmailText, hasBlock, introLine, locateClaims, openingLine, stripSignoff, subjectIsClean, type EmailText } from "@/lib/outreach/validate";
+import { AiRefusalError, AiSpendLimitError, AiUnavailableError, callStructured } from "./client";
+import { CHECK_BACK_SYSTEM, CHECK_PROMPT_VERSION, CHECK_SYSTEM, FOLLOWUP_SYSTEM, LAST_NOTE_SYSTEM, OUTREACH_PROMPT_VERSION, OUTREACH_SYSTEM, SUBJECTS_SYSTEM } from "./prompts";
 import { stepNoun, type WrittenStep } from "@/lib/outreach/steps";
-import { FIRST_STEPS, type FirstStep } from "@/lib/seller";
-import { EmailCheckSchema, OutreachSchema, SubjectsSchema } from "./schemas";
+import { FIRST_STEPS, KIND_WORDS, type FirstStep } from "@/lib/seller";
+import type { OfferKind } from "@/lib/offers";
+import { EmailCheckSchema, OUTREACH_SCHEMA_VERSION, OutreachSchema, SubjectsSchema } from "./schemas";
 
 export interface OutreachContext {
   business: { id: string; name: string; city?: string | null; region?: string | null; category?: string | null };
@@ -31,6 +32,8 @@ export interface OutreachContext {
     result?: string;
     proof?: string;
     firstStep?: FirstStep;
+    /** A service, a product, software or advice, as the sender said; empty when not said. */
+    kind?: OfferKind;
   };
   opportunity: {
     title: string;
@@ -57,6 +60,8 @@ export interface OutreachContext {
   theirReply?: { receivedAt: string; summary: string } | null;
   /** Other emails in the batch, so this one does not repeat them. */
   others: { subject: string; body: string; label: string }[];
+  /** What the operator asked the research to look for, from the search that found this business. */
+  focus?: string | null;
   /** What the operator asked for when regenerating. */
   feedback?: string | null;
 }
@@ -99,8 +104,8 @@ export function buildOutreachInput(ctx: OutreachContext, problems: string[] = []
   return `Recipient: ${ctx.business.name}${ctx.business.category ? ` (${ctx.business.category})` : ""}, ${[ctx.business.city, ctx.business.region].filter(Boolean).join(", ") || "location unknown"}
 Greeting to use as the first line: ${ctx.greeting}
 
-Sender: ${ctx.sender.name || "the owner"}${ctx.sender.company ? ` of ${ctx.sender.company}` : ""}. What the sender offers, in the sender's own words: ${ctx.sender.offer || "custom software, integrations and automation"}.${ctx.sender.result?.trim() ? `\nWhat the sender's customers get out of it: ${ctx.sender.result.trim()}` : ""}
-${ctx.step === 0 ? `What to ask for (the one question that ends this email): ${step.ask}.` : ctx.step === 2 ? "" : `What the first email asked for: ${step.ask}. ${step.renew}`}${ctx.step === 1 && ctx.sender.proof?.trim() ? `\nA result the sender can back up (use at most one, in the sender's terms, adding nothing): ${ctx.sender.proof.trim().slice(0, 800)}` : ""}
+Sender: ${ctx.sender.name || "the owner"}${ctx.sender.company ? ` of ${ctx.sender.company}` : ""}. What the sender offers, in the sender's own words: ${ctx.sender.offer || "custom software, integrations and automation"}.${ctx.sender.kind ? `\nKind of offer: ${KIND_WORDS[ctx.sender.kind]}.` : ""}${ctx.sender.result?.trim() ? `\nWhat the sender's customers get out of it: ${ctx.sender.result.trim()}` : ""}
+${ctx.step === 0 ? `What to ask for (the one question that ends this email): ${step.ask}.` : ctx.step === 2 ? "" : `What the first email asked for: ${step.ask}. ${step.renew}`}${(ctx.step === 0 || ctx.step === 1) && ctx.sender.proof?.trim() ? `\nA result the sender can back up (${ctx.step === 0 ? "optional: " : ""}use at most one, in the sender's terms, adding nothing): ${ctx.sender.proof.trim().slice(0, 800)}` : ""}${ctx.focus?.trim() ? `\nWhat the sender asked the research to look for in this company: ${ctx.focus.trim().slice(0, 300)}` : ""}
 Booking link: ${ctx.step === 1 || ctx.step === 3 ? ctx.sender.bookingLink || "(none: include no links)" : ctx.step === 2 ? "(not used in a last note: include no links)" : "(not used in a first email: include no links)"}
 ${ctx.sender.voiceSamples.trim() ? `\nVoice samples written by the sender (match rhythm and word choice only):\n<voice>\n${ctx.sender.voiceSamples.trim().slice(0, 4000)}\n</voice>\n` : ""}
 <website_content>
@@ -149,13 +154,76 @@ export interface OutreachOutcome {
   attempts: number;
 }
 
-/** The independent claim check alone (also used after the operator edits an email and asks to re-check it). */
-export async function checkEmailAgainstEvidence(email: EmailText, pack: EvidencePack, businessId: string): Promise<{ issues: DraftIssue[]; statements: NonNullable<DraftValidation["statements"]>; model: string; costUsd: number }> {
-  const res = await callStructured({ stage: "check", effort: "low", system: CHECK_SYSTEM, user: buildCheckInput(email, pack), schema: EmailCheckSchema, businessId, maxTokens: 6000 });
+export type CheckFailure = NonNullable<DraftValidation["checkFailure"]>;
+type CheckedStatement = NonNullable<DraftValidation["statements"]>[number];
+
+/**
+ * What the independent check found, set against what the writer said it was claiming (the migration brief,
+ * Phase 6: "compare with the writer's mapping; reject omitted, contradictory, unsupported or overstated
+ * claims"). The checker listed the statements itself, without the writer's list. Pure: tested with fixtures.
+ */
+export function compareWithWriter(statements: (CheckedStatement & { note?: string })[], email: EmailText, pack: EvidencePack): DraftIssue[] {
   const issues: DraftIssue[] = [];
-  for (const s of res.data.statements) if (s.verdict === "unsupported") issues.push({ severity: "block", code: "unsupported_statement", message: `Not supported by the research: "${s.text.slice(0, 140)}"${s.note ? ` (${s.note})` : ""}.` });
+  const known = new Set(pack.verified.map((v) => v.ref));
+  const tidy = (t: string) => t.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, " ").replace(/\s+/g, " ").trim();
+  const overlaps = (a: string, b: string) => {
+    const [x, y] = [tidy(a), tidy(b)];
+    if (!x || !y) return false;
+    if (x.includes(y) || y.includes(x)) return true;
+    const [wa, wb] = [new Set(x.split(" ")), new Set(y.split(" "))];
+    const shared = [...wa].filter((w) => wb.has(w) && w.length > 3).length;
+    return shared >= Math.max(2, Math.ceil(Math.min(wa.size, wb.size) * 0.6));
+  };
+  for (const s of statements) {
+    const said = `"${s.text.slice(0, 140)}"${s.note ? ` (${s.note})` : ""}`;
+    if (s.verdict === "unsupported") issues.push({ severity: "block", code: "unsupported_statement", message: `Not supported by the research: ${said}.` });
+    else if (s.verdict === "overstated") issues.push({ severity: "block", code: "overstated_statement", message: `Says more than the research shows: ${said}.` });
+    else if (s.verdict === "supported") {
+      // "Supported" must name evidence that is in the pack: a verdict that points at nothing proves nothing.
+      const cited = s.evidence.filter((r) => known.has(r));
+      if (!cited.length) {
+        issues.push({ severity: "block", code: "check_without_evidence", message: `The check called this supported without naming research that supports it: ${said}.` });
+        continue;
+      }
+      const mine = email.claims.filter((c) => overlaps(c.text, s.text));
+      // A statement about the business that the writer did not list as a claim: it went unexamined on the writer's side.
+      if (!mine.length) issues.push({ severity: "block", code: "omitted_claim", message: `A statement about the business was not listed among the email's claims: ${said}.` });
+      // The writer and the checker each say what it rests on; when they name different things, one of them is wrong.
+      else if (!mine.some((c) => c.factKeys.some((k) => cited.includes(k)))) issues.push({ severity: "block", code: "contradictory_claim", message: `The writer and the check disagree on what this rests on: ${said}.` });
+    }
+  }
+  return issues;
+}
+
+/** Why a check gave no verdict, from the error it ended with. */
+function failureOf(err: unknown): CheckFailure | null {
+  if (err instanceof AiSpendLimitError) return "budget";
+  if (err instanceof AiRefusalError) return "refused";
+  if (err instanceof AiUnavailableError) return "unavailable";
+  if (err instanceof Error && /schema|parse|JSON|malformed|truncat|max_tokens/i.test(err.message)) return "malformed";
+  return null;
+}
+
+/**
+ * The independent claim check alone (also used after the operator edits an email and asks to re-check it):
+ * a fresh request with the subject, the body and the evidence. No reasoning of the writer, no history, no
+ * list of claims. When it gives no verdict (the provider is down, it refused, the answer is unreadable, the
+ * budget is spent), that is a result of its own: the email is held for a person, never passed.
+ */
+export async function checkEmailAgainstEvidence(email: EmailText, pack: EvidencePack, businessId: string): Promise<{ issues: DraftIssue[]; statements: NonNullable<DraftValidation["statements"]>; model: string | null; costUsd: number; ms: number; failure: CheckFailure | null }> {
+  const started = Date.now();
+  let res: Awaited<ReturnType<typeof callStructured<typeof EmailCheckSchema>>>;
+  try {
+    res = await callStructured({ stage: "check", effort: "low", system: CHECK_SYSTEM, user: buildCheckInput(email, pack), schema: EmailCheckSchema, businessId, maxTokens: 6000 });
+  } catch (err) {
+    const failure = failureOf(err);
+    if (!failure) throw err; // something that may pass on another try of the job: not a verdict, and not hidden
+    const why = { unavailable: "the checking service could not be reached", refused: "the checking service declined to answer", budget: "the budget for AI is used up", malformed: "its answer could not be read" }[failure];
+    return { issues: [{ severity: "block", code: "check_unavailable", message: `The independent check did not run (${why}). Nothing has verified what this email says about the business.` }], statements: [], model: null, costUsd: 0, ms: Date.now() - started, failure };
+  }
+  const issues = compareWithWriter(res.data.statements, email, pack);
   for (const t of res.data.tone_problems) issues.push({ severity: "warn", code: "tone", message: `Tone: ${t}` });
-  return { issues, statements: res.data.statements.map((s) => ({ text: s.text, verdict: s.verdict, evidence: s.evidence })), model: res.model, costUsd: res.usage.costUsd };
+  return { issues, statements: res.data.statements.map((s) => ({ text: s.text, verdict: s.verdict, evidence: s.evidence })), model: res.model, costUsd: res.usage.costUsd, ms: Date.now() - started, failure: null };
 }
 
 /**
@@ -198,6 +266,8 @@ Write five alternative subjects.`,
 }
 
 export const MAX_WRITE_ATTEMPTS = 2;
+/** What every result of the checks is recorded with. */
+export const CHECK_VERSIONS = { prompt: OUTREACH_PROMPT_VERSION, checkPrompt: CHECK_PROMPT_VERSION, schema: OUTREACH_SCHEMA_VERSION, validator: VALIDATOR_VERSION };
 
 const SYSTEM_FOR_STEP: Record<WrittenStep, string> = { 0: OUTREACH_SYSTEM, 1: FOLLOWUP_SYSTEM, 2: LAST_NOTE_SYSTEM, 3: CHECK_BACK_SYSTEM };
 
@@ -213,21 +283,31 @@ export async function writeOutreachEmail(ctx: OutreachContext): Promise<Outreach
       // A follow-up continues the thread, so it keeps the first email's subject.
       subject: ctx.step > 0 && ctx.firstEmail ? ctx.firstEmail.subject : capitalizeSubject(res.data.subject),
       body: stripSignoff(res.data.body, ctx.sender.name),
-      claims: res.data.claims.map((c) => ({ text: c.text, factKeys: [...new Set(c.fact_keys)] })),
+      claims: [],
     };
+    // Each claim with its place in the body and the stored evidence behind the research it cites.
+    const evidenceOf = new Map(ctx.pack.verified.map((v) => [v.ref, v.evidenceId ?? null]));
+    email.claims = locateClaims(email.body, res.data.claims.map((c) => ({ text: c.text, factKeys: [...new Set(c.fact_keys)] }))).map((c) => ({ ...c, evidenceIds: c.factKeys.map((k) => evidenceOf.get(k)).filter((x): x is string => Boolean(x)) }));
     const issues = checkEmailText(email, { pack: ctx.pack, bookingLink: ctx.sender.bookingLink, step: ctx.step, others: ctx.others, callIsTheAsk: ctx.sender.firstStep === "call", senderSays: [ctx.sender.offer, ctx.sender.result, ctx.sender.proof].filter(Boolean).join(" ") });
     let statements: DraftValidation["statements"];
     let checkedBy: string | null = null;
+    let checkMs: number | undefined;
+    let checkFailure: CheckFailure | null = null;
     // The claim check costs a call: skip it when the fixed checks already force a rewrite.
     if (!hasBlock(issues)) {
       const chk = await checkEmailAgainstEvidence(email, ctx.pack, ctx.business.id);
       costUsd += chk.costUsd;
       issues.push(...chk.issues);
-      statements = chk.statements;
+      statements = chk.failure ? undefined : chk.statements;
       checkedBy = chk.model;
+      checkMs = chk.ms;
+      checkFailure = chk.failure;
     }
-    last = { email, validation: { passed: !hasBlock(issues), issues, statements, checkedBy, checkedAt: nowIso() }, model: res.model, costUsd, attempts: attempt };
+    // A pass by the checker never undoes a failure of the fixed checks: both lists of issues count.
+    last = { email, validation: { passed: !hasBlock(issues), issues, statements, checkedBy, checkedAt: nowIso(), versions: CHECK_VERSIONS, checkMs, checkFailure }, model: res.model, costUsd, attempts: attempt };
     if (last.validation.passed) break;
+    // The check itself did not run: writing the email again would not make it run.
+    if (checkFailure) break;
     problems = issues.filter((i) => i.severity === "block").map((i) => i.message);
   }
   return last!;

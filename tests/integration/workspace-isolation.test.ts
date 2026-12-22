@@ -3,9 +3,10 @@
  * never seen, matched or changed from the other. Everything runs through the
  * real queries, the search engine and the job queue; the map source is a fake.
  */
+import { firstRow } from "@/db/client";
 import { beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import { resetEnv, useTempDb } from "../helpers";
+import { resetEnv, useTempDb, ownerDb } from "../helpers";
 import { FIRST_WORKSPACE_ID, businesses, businessSources, jobs, removedBusinesses, searches } from "@/db/schema";
 import { runDiscovery } from "@/lib/discovery/engine";
 import type { BusinessCandidate, DiscoveryProvider } from "@/lib/discovery/types";
@@ -37,8 +38,8 @@ describe("workspace isolation", () => {
   /** A search stored the way the form stores it, in whatever workspace is acting. */
   const mkSearch = async (name: string) => {
     const id = newId();
-    await db.insert(searches).values({ id, workspaceId: await workspaceId(), name, industry: "generic", country: "GB", city: "Leeds", maxResults: 20, requireWebsite: false, autoInvestigate: false, providers: ["google_maps"], status: "done" }).run();
-    return (await db.select().from(searches).where(eq(searches.id, id)).get())!;
+    await db.insert(searches).values({ id, workspaceId: await workspaceId(), name, industry: "generic", country: "GB", city: "Leeds", maxResults: 20, requireWebsite: false, autoInvestigate: false, providers: ["google_maps"], status: "done" });
+    return (await ownerDb().select().from(searches).where(eq(searches.id, id)).then(firstRow))!;
   };
   const searchIn = (ws: string, name: string) => runInWorkspace(ws, async () => {
     const search = await mkSearch(name);
@@ -49,7 +50,7 @@ describe("workspace isolation", () => {
   it("keeps the searches and businesses of one workspace out of every list, count and page of the other", async () => {
     const a = await searchIn(A, "Trades in Leeds");
     expect(a.run.stats.created).toBe(2);
-    const fern = (await db.select().from(businesses).all()).find((x) => x.name === "Fernhill Joinery")!;
+    const fern = (await ownerDb().select().from(businesses)).find((x) => x.name === "Fernhill Joinery")!;
     expect(fern.workspaceId).toBe(A);
     await runInWorkspace(A, () => setStage(fern.id, "qualified", "looks right"));
 
@@ -95,8 +96,8 @@ describe("workspace isolation", () => {
         expect(await removeBusiness(fern.id)).toMatchObject({ ok: false });
       });
     }
-    expect((await db.select().from(businesses).where(eq(businesses.id, fern.id)).get())!.status).toBe("new");
-    expect(await db.select().from(jobs).all()).toHaveLength(0);
+    expect((await ownerDb().select().from(businesses).where(eq(businesses.id, fern.id)).then(firstRow))!.status).toBe("new");
+    expect(await ownerDb().select().from(jobs)).toHaveLength(0);
 
     // And the other way round: what B finds stays in B.
     await searchIn(B, "Joiners");
@@ -111,7 +112,7 @@ describe("workspace isolation", () => {
     // B's search does not see A's copies as "already known": both are new to B.
     expect(a.run.stats).toMatchObject({ created: 2, merged: 0 });
     expect(b.run.stats).toMatchObject({ created: 2, merged: 0 });
-    const ferns = (await db.select().from(businesses).all()).filter((x) => x.name === "Fernhill Joinery");
+    const ferns = (await ownerDb().select().from(businesses)).filter((x) => x.name === "Fernhill Joinery");
     expect(ferns.map((x) => x.workspaceId).sort()).toEqual([A, B].sort());
     expect(new Set(ferns.map((x) => x.id)).size).toBe(2);
     expect(await namesIn(A)).toEqual(["Fernhill Joinery", "Oakbeck Plumbing"]);
@@ -126,15 +127,15 @@ describe("workspace isolation", () => {
     // Searching again inside a workspace recognises its own copy by its listing: each workspace has its own link to it.
     const again = await runInWorkspace(B, async () => runDiscovery(db, b.search, mapSource()));
     expect(again.stats).toMatchObject({ created: 0, merged: 2 });
-    expect(await db.select().from(businesses).all()).toHaveLength(4);
-    expect((await db.select().from(businessSources).where(eq(businessSources.providerId, "place-fern")).all()).map((s) => s.businessId).sort()).toEqual([inA.id, inB.id].sort());
+    expect(await ownerDb().select().from(businesses)).toHaveLength(4);
+    expect((await ownerDb().select().from(businessSources).where(eq(businessSources.providerId, "place-fern"))).map((s) => s.businessId).sort()).toEqual([inA.id, inB.id].sort());
   });
 
   it("does not let a business removed in one workspace be skipped by a search in another", async () => {
     await searchIn(A, "A looks");
-    const fernA = (await db.select().from(businesses).all()).find((x) => x.name === "Fernhill Joinery")!;
+    const fernA = (await ownerDb().select().from(businesses)).find((x) => x.name === "Fernhill Joinery")!;
     expect(await runInWorkspace(A, () => removeBusiness(fernA.id))).toEqual({ ok: true, name: "Fernhill Joinery" });
-    expect((await db.select().from(removedBusinesses).all()).map((r) => r.workspaceId)).toEqual([A]);
+    expect((await ownerDb().select().from(removedBusinesses)).map((r) => r.workspaceId)).toEqual([A]);
     expect((await runInWorkspace(A, () => listRemoved())).map((r) => r.name)).toEqual(["Fernhill Joinery"]);
     expect(await runInWorkspace(B, () => listRemoved())).toEqual([]);
 
@@ -150,37 +151,37 @@ describe("workspace isolation", () => {
 
   it("runs a job as the workspace it was queued in", async () => {
     await searchIn(A, "A looks");
-    const fern = (await db.select().from(businesses).all()).find((x) => x.name === "Fernhill Joinery")!;
-    const oak = (await db.select().from(businesses).all()).find((x) => x.name === "Oakbeck Plumbing")!;
+    const fern = (await ownerDb().select().from(businesses)).find((x) => x.name === "Fernhill Joinery")!;
+    const oak = (await ownerDb().select().from(businesses)).find((x) => x.name === "Oakbeck Plumbing")!;
     const queued = await runInWorkspace(A, () => enqueueInvestigation(fern.id));
-    expect((await db.select().from(jobs).where(eq(jobs.id, queued.id)).get())!.workspaceId).toBe(A);
+    expect((await ownerDb().select().from(jobs).where(eq(jobs.id, queued.id)).then(firstRow))!.workspaceId).toBe(A);
     // The same kind of job for A's other business, but carrying B's workspace (as if queued from there).
     const foreign = await runInWorkspace(B, () => enqueueJob("investigate_business", { businessId: oak.id, mode: "auto" }));
-    expect((await db.select().from(jobs).where(eq(jobs.id, foreign.id)).get())!.workspaceId).toBe(B);
+    expect((await ownerDb().select().from(jobs).where(eq(jobs.id, foreign.id)).then(firstRow))!.workspaceId).toBe(B);
 
     // The worker itself has no workspace; each handler gets its job's.
     expect(await drainQueue(["investigate_business"])).toBe(2);
     // A's job found its business and got as far as the first thing it needs (no research key in tests).
-    const fernAfter = (await db.select().from(businesses).where(eq(businesses.id, fern.id)).get())!;
+    const fernAfter = (await ownerDb().select().from(businesses).where(eq(businesses.id, fern.id)).then(firstRow))!;
     expect(fernAfter.status).toBe("failed");
     expect(fernAfter.statusMessage).toMatch(/FIRECRAWL_API_KEY/);
     // B's job could not see A's business and left it alone.
-    expect((await db.select().from(jobs).where(eq(jobs.id, foreign.id)).get())!).toMatchObject({ status: "failed", error: expect.stringMatching(/not found/) });
-    expect((await db.select().from(businesses).where(eq(businesses.id, oak.id)).get())!.status).toBe("new");
+    expect((await ownerDb().select().from(jobs).where(eq(jobs.id, foreign.id)).then(firstRow))!).toMatchObject({ status: "failed", error: expect.stringMatching(/not found/) });
+    expect((await ownerDb().select().from(businesses).where(eq(businesses.id, oak.id)).then(firstRow))!.status).toBe("new");
   });
 
-  it("puts everything done without a workspace into the first one", async () => {
+  it("keeps to the workspace that is acting, also across awaits and nested calls (here the tests' default, the first one)", async () => {
     expect(await workspaceId()).toBe(FIRST_WORKSPACE_ID);
     const search = await mkSearch("No workspace set");
     const run = await runDiscovery(db, search, mapSource());
     expect(run.stats.created).toBe(2);
-    expect((await db.select().from(searches).all()).map((s) => s.workspaceId)).toEqual([FIRST_WORKSPACE_ID]);
-    expect([...new Set((await db.select().from(businesses).all()).map((x) => x.workspaceId))]).toEqual([FIRST_WORKSPACE_ID]);
+    expect((await ownerDb().select().from(searches)).map((s) => s.workspaceId)).toEqual([FIRST_WORKSPACE_ID]);
+    expect([...new Set((await ownerDb().select().from(businesses)).map((x) => x.workspaceId))]).toEqual([FIRST_WORKSPACE_ID]);
     expect((await listBusinesses()).total).toBe(2);
     expect((await runInWorkspace(FIRST_WORKSPACE_ID, () => listBusinesses())).total).toBe(2);
     expect((await runInWorkspace(A, () => listBusinesses())).total).toBe(0);
     const { id } = await enqueueJob("sync_mailbox", {});
-    expect((await db.select().from(jobs).where(eq(jobs.id, id)).get())!.workspaceId).toBe(FIRST_WORKSPACE_ID);
+    expect((await ownerDb().select().from(jobs).where(eq(jobs.id, id)).then(firstRow))!.workspaceId).toBe(FIRST_WORKSPACE_ID);
     // Inside a workspace the answer is that workspace, also across awaits and nested calls.
     expect(await runInWorkspace(A, async () => [await workspaceId(), await runInWorkspace(B, () => workspaceId()), await workspaceId()])).toEqual([A, B, A]);
   });

@@ -1,8 +1,37 @@
+/**
+ * The database schema (PostgreSQL). Every tenant table carries workspace_id, whose default is the workspace
+ * of the current transaction: an insert outside a workspace fails instead of landing in somebody's data.
+ * Instants are timestamptz in the database and ISO strings in code.
+ *
+ * What a table definition cannot say (roles, row-level security, same-workspace references) is in the
+ * hand-reviewed migration drizzle/pg/0001_roles_and_rls.sql, written by scripts/migration/gen-pg-rls.py.
+ * The SQLite schema this replaced is kept for reference in drizzle/legacy-sqlite/.
+ */
 import { sql } from "drizzle-orm";
-import { index, integer, primaryKey, real, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+import { boolean, customType, doublePrecision as real, index, integer, numeric, pgTable, primaryKey, text, uniqueIndex } from "drizzle-orm/pg-core";
 
-const now = () => sql`(strftime('%Y-%m-%dT%H:%M:%fZ','now'))`;
-const json = <T>(name: string) => text(name, { mode: "json" }).$type<T>();
+/** An instant: timestamptz in the database, the ISO string the application has always used in code. */
+const instant = customType<{ data: string; driverData: string | Date }>({
+  dataType: () => "timestamp with time zone",
+  fromDriver: (v) => (v instanceof Date ? v : new Date(v)).toISOString(),
+  toDriver: (v) => v,
+});
+const now = () => sql`now()`;
+/**
+ * Money: US dollars as an exact decimal with six places (a millionth of a dollar, the unit the cost ledger
+ * counts in), never a floating-point number. The currency is in the column's name: every amount in this
+ * schema is USD, the currency the providers bill in.
+ */
+const usd = (name: string) => numeric(name, { precision: 14, scale: 6, mode: "number" });
+/**
+ * JSON, decoded once. The driver already turns jsonb into a value; the stock jsonb column would then decode a
+ * stored string a second time, and "78701" came back as a number. Written as text so that an array is sent as
+ * JSON and not as a PostgreSQL array.
+ */
+const jsonOnce = customType<{ data: unknown; driverData: unknown }>({ dataType: () => "jsonb", toDriver: (v) => JSON.stringify(v), fromDriver: (v) => v });
+const json = <T>(name: string) => jsonOnce(name).$type<T>();
+/** The workspace of the current transaction (set by withWorkspace); null outside one, which a NOT NULL column refuses. */
+export const currentWorkspace = sql`nullif(current_setting('app.workspace_id', true), '')`;
 
 // ---------------------------------------------------------------- searches
 /**
@@ -14,9 +43,47 @@ const json = <T>(name: string) => text(name, { mode: "json" }).$type<T>();
  */
 export const FIRST_WORKSPACE_ID = "ws-first";
 
-export const searches = sqliteTable("searches", {
+/** What an offer says, without who is writing: the part of the seller that a search pins (src/lib/offer-versions.ts). */
+export type OfferContent = {
+  offer: string;
+  result: string;
+  sellsTo: string[];
+  leavesOut: string[];
+  sizes: string[];
+  fitSigns: string;
+  examples: string;
+  proof: string;
+  firstStep: string;
+  offerId: string;
+  offerName: string;
+  kind: string;
+  buildsSoftware: boolean;
+  isDefault: boolean;
+};
+
+/**
+ * An offer as it stood at one moment. A search names one, its businesses keep it, and research and emails
+ * are done for it: an edit in Settings makes a new version for work started later and changes nothing under
+ * way. A version is never changed; the same content is stored once (the digest).
+ */
+export const offerVersions = pgTable(
+  "offer_versions",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: text("workspace_id").notNull().default(currentWorkspace),
+    /** Which of the workspace's offers ("main" or an id from settings.offers). */
+    offerId: text("offer_id").notNull(),
+    /** SHA-256 of the content in a fixed key order: the version's name. */
+    digest: text("digest").notNull(),
+    content: json<OfferContent>("content").notNull(),
+    createdAt: instant("created_at").notNull().default(now()),
+  },
+  (t) => [uniqueIndex("offer_versions_ws_offer_digest_idx").on(t.workspaceId, t.offerId, t.digest)],
+);
+
+export const searches = pgTable("searches", {
   id: text("id").primaryKey(),
-  workspaceId: text("workspace_id").notNull().default(FIRST_WORKSPACE_ID),
+  workspaceId: text("workspace_id").notNull().default(currentWorkspace),
   name: text("name").notNull(),
   industry: text("industry").notNull(),
   categoryQuery: text("category_query"),
@@ -25,17 +92,19 @@ export const searches = sqliteTable("searches", {
   city: text("city"),
   keywords: text("keywords"),
   maxResults: integer("max_results").notNull().default(50),
-  requireWebsite: integer("require_website", { mode: "boolean" }).notNull().default(true),
+  requireWebsite: boolean("require_website").notNull().default(true),
   providers: json<string[]>("providers").notNull(),
-  autoInvestigate: integer("auto_investigate", { mode: "boolean" }).notNull().default(true),
+  autoInvestigate: boolean("auto_investigate").notNull().default(true),
   /** Discovery filters and automation settings (see src/lib/search-input.ts). Null = defaults. */
   filters: json<SearchFilters>("filters"),
+  /** The offer as it was when the search was started (offer_versions): what its businesses are researched and written to for. */
+  offerVersionId: text("offer_version_id"),
   status: text("status").notNull().default("queued"), // queued|running|done|failed
   stats: json<SearchStats>("stats"),
   error: text("error"),
-  createdAt: text("created_at").notNull().default(now()),
-  updatedAt: text("updated_at").notNull().default(now()),
-});
+  createdAt: instant("created_at").notNull().default(now()),
+  updatedAt: instant("updated_at").notNull().default(now()),
+}, (t) => [index("searches_ws_created_idx").on(t.workspaceId, t.createdAt)]);
 
 export type SearchStats = {
   providerResults: Record<string, { found: number; error?: string; durationMs?: number; cached?: "all" | "some" | "none"; release?: string }>;
@@ -98,6 +167,9 @@ export type SearchFilters = {
   /** Keep only listings with at least this many reviews / this rating (0 or absent = no limit). A listing without the figure does not pass a limit. */
   minReviews?: number;
   minRating?: number;
+  /** Which of the operator's offers the search is for (absent = the main offer), and what its research should look for. */
+  offerId?: string | null;
+  lookFor?: string | null;
 };
 
 // --------------------------------------------------------------- businesses
@@ -107,11 +179,11 @@ export type SearchFilters = {
  * verdict (set when profiled) is the qualification outcome:
  *   qualified | needs_review | not_a_fit | insufficient_evidence | no_contact
  */
-export const businesses = sqliteTable(
+export const businesses = pgTable(
   "businesses",
   {
     id: text("id").primaryKey(),
-    workspaceId: text("workspace_id").notNull().default(FIRST_WORKSPACE_ID),
+    workspaceId: text("workspace_id").notNull().default(currentWorkspace),
     name: text("name").notNull(),
     nameNormalized: text("name_normalized").notNull(),
     industry: text("industry").notNull(),
@@ -135,7 +207,7 @@ export const businesses = sqliteTable(
     bestAttractiveness: integer("best_attractiveness"),
     bestConfidence: integer("best_confidence"),
     priority: integer("priority"),
-    investigatedAt: text("investigated_at"),
+    investigatedAt: instant("investigated_at"),
     /** Pre-investigation ranking (0-100): how worth researching this candidate looks from discovery data alone. */
     leadScore: integer("lead_score"),
     /** independent | chain | unknown — chains/franchises are deprioritized, never hidden. */
@@ -153,6 +225,15 @@ export const businesses = sqliteTable(
     /** Where the email came from: site (published on their own website) | listing | manual. Never guessed. */
     emailSource: text("email_source"),
     emailSourceUrl: text("email_source_url"),
+    /** Which of the operator's offers this business was found for (settings `offers`); null = the main offer of the profile. */
+    offerId: text("offer_id"),
+    /**
+     * The exact version of that offer the business is being worked for (offer_versions): taken from the search that
+     * found it, or at its first research. Editing the offer later does not change it; researching again does.
+     */
+    offerVersionId: text("offer_version_id"),
+    /** What the operator asked the research to look for, from the search that found it; null = nothing in particular. */
+    researchFocus: text("research_focus"),
     /** valid (syntax + mail servers answer) | invalid | unchecked. */
     emailStatus: text("email_status"),
     /** A contact person named on the site, only when verified with a quote. */
@@ -160,18 +241,27 @@ export const businesses = sqliteTable(
     /** Listing rating and review count (Google Maps): a verifiable signal of activity and size. */
     rating: real("rating"),
     reviewCount: integer("review_count"),
-    createdAt: text("created_at").notNull().default(now()),
-    updatedAt: text("updated_at").notNull().default(now()),
+    createdAt: instant("created_at").notNull().default(now()),
+    updatedAt: instant("updated_at").notNull().default(now()),
   },
-  (t) => [index("businesses_domain_idx").on(t.websiteDomain), index("businesses_name_city_idx").on(t.nameNormalized, t.city), index("businesses_status_idx").on(t.status), index("businesses_priority_idx").on(t.priority)],
+  // Every lookup is inside one workspace: the workspace leads each index. Lists by date; the three ways a
+  // found business is matched to one already known (website, name and town, phone); the counts by status and verdict.
+  (t) => [
+    index("businesses_ws_created_idx").on(t.workspaceId, t.createdAt),
+    index("businesses_ws_domain_idx").on(t.workspaceId, t.websiteDomain),
+    index("businesses_ws_name_city_idx").on(t.workspaceId, t.nameNormalized, t.city),
+    index("businesses_ws_phone_idx").on(t.workspaceId, t.phone),
+    index("businesses_ws_status_idx").on(t.workspaceId, t.status),
+    index("businesses_ws_verdict_idx").on(t.workspaceId, t.verdict),
+  ],
 );
 
-export const businessSources = sqliteTable(
+export const businessSources = pgTable(
   "business_sources",
   {
     id: text("id").primaryKey(),
     /** The workspace of the business: a map listing may be saved once per workspace, by any number of workspaces. */
-    workspaceId: text("workspace_id").notNull().default(FIRST_WORKSPACE_ID),
+    workspaceId: text("workspace_id").notNull().default(currentWorkspace),
     businessId: text("business_id")
       .notNull()
       .references(() => businesses.id, { onDelete: "cascade" }),
@@ -181,14 +271,15 @@ export const businessSources = sqliteTable(
     attribution: text("attribution"),
     searchId: text("search_id").references(() => searches.id, { onDelete: "set null" }),
     raw: json<Record<string, unknown>>("raw"),
-    discoveredAt: text("discovered_at").notNull().default(now()),
+    discoveredAt: instant("discovered_at").notNull().default(now()),
   },
   (t) => [uniqueIndex("business_sources_ws_provider_pid").on(t.workspaceId, t.provider, t.providerId), index("business_sources_business_idx").on(t.businessId)],
 );
 
-export const searchResults = sqliteTable(
+export const searchResults = pgTable(
   "search_results",
   {
+    workspaceId: text("workspace_id").notNull().default(currentWorkspace),
     searchId: text("search_id")
       .notNull()
       .references(() => searches.id, { onDelete: "cascade" }),
@@ -196,22 +287,23 @@ export const searchResults = sqliteTable(
       .notNull()
       .references(() => businesses.id, { onDelete: "cascade" }),
     rank: integer("rank").notNull(),
-    wasNew: integer("was_new", { mode: "boolean" }).notNull().default(true),
+    wasNew: boolean("was_new").notNull().default(true),
   },
-  (t) => [uniqueIndex("search_results_pk").on(t.searchId, t.businessId)],
+  (t) => [uniqueIndex("search_results_pk").on(t.searchId, t.businessId), index("search_results_business_idx").on(t.businessId)],
 );
 
 // ------------------------------------------------------------ investigation
-export const investigations = sqliteTable(
+export const investigations = pgTable(
   "investigations",
   {
+    workspaceId: text("workspace_id").notNull().default(currentWorkspace),
     id: text("id").primaryKey(),
     businessId: text("business_id")
       .notNull()
       .references(() => businesses.id, { onDelete: "cascade" }),
     status: text("status").notNull().default("running"), // running|done|failed
-    startedAt: text("started_at").notNull().default(now()),
-    finishedAt: text("finished_at"),
+    startedAt: instant("started_at").notNull().default(now()),
+    finishedAt: instant("finished_at"),
     durationMs: integer("duration_ms"),
     error: text("error"),
     pagesFetched: integer("pages_fetched").notNull().default(0),
@@ -219,7 +311,9 @@ export const investigations = sqliteTable(
     factsVerified: integer("facts_verified").notNull().default(0),
     factsRejected: integer("facts_rejected").notNull().default(0),
     model: text("model"),
-    costUsd: real("cost_usd").notNull().default(0),
+    /** The version of the offer this research was done for (offer_versions). */
+    offerVersionId: text("offer_version_id"),
+    costUsd: usd("cost_usd").notNull().default(0),
     /** Firecrawl credits spent (pages scraped, site maps, finder checks); 0 when stored pages were reused. */
     creditsUsed: integer("credits_used").notNull().default(0),
     workflows: json<{ name: string; factKeys: string[] }[]>("workflows"),
@@ -230,12 +324,13 @@ export const investigations = sqliteTable(
     /** Version of the research prompt and output contract that produced this result. */
     promptVersion: text("prompt_version"),
   },
-  (t) => [index("investigations_business_idx").on(t.businessId)],
+  (t) => [index("investigations_business_started_idx").on(t.businessId, t.startedAt)],
 );
 
-export const pages = sqliteTable(
+export const pages = pgTable(
   "pages",
   {
+    workspaceId: text("workspace_id").notNull().default(currentWorkspace),
     id: text("id").primaryKey(),
     investigationId: text("investigation_id")
       .notNull()
@@ -254,21 +349,57 @@ export const pages = sqliteTable(
     /** The page as delivered, kept so detectors can run again without a new crawl. */
     html: text("html"),
     contentHash: text("content_hash"),
+    /**
+     * SHA-256 of `text` as stored: the name of this version of the page. A page row is written once and never
+     * changed (the database refuses an update), so a quote's position in it stays true (src/lib/research/evidence.ts).
+     */
+    textDigest: text("text_digest"),
+    /** How `text` was extracted from the HTML; positions are comparable only within one version. */
+    extractionVersion: text("extraction_version"),
+    /** The language the page declares (the lang attribute), as written; null when it declares none. */
+    language: text("language"),
     /** Firecrawl credits this page cost (0 when reused from storage). */
     credits: integer("credits").notNull().default(0),
     bytes: integer("bytes"),
     error: text("error"),
     /** firecrawl (fetched through Firecrawl) | stored (reused from an earlier investigation); older rows: static | browser. */
     renderer: text("renderer").notNull().default("static"),
-    fetchedAt: text("fetched_at").notNull().default(now()),
+    fetchedAt: instant("fetched_at").notNull().default(now()),
   },
-  (t) => [index("pages_business_idx").on(t.businessId)],
+  (t) => [index("pages_business_idx").on(t.businessId), index("pages_investigation_idx").on(t.investigationId)],
+);
+
+/**
+ * The exact words a fact or an observation rests on, and where they are: a slice of one page version.
+ * `text.slice(startOffset, endOffset) === quote` for that page's stored text (UTF-16 code units, end exclusive).
+ * Written once; removed only together with its page.
+ */
+export const evidence = pgTable(
+  "evidence",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: text("workspace_id").notNull().default(currentWorkspace),
+    businessId: text("business_id")
+      .notNull()
+      .references(() => businesses.id, { onDelete: "cascade" }),
+    pageId: text("page_id")
+      .notNull()
+      .references(() => pages.id, { onDelete: "cascade" }),
+    quote: text("quote").notNull(),
+    startOffset: integer("start_offset").notNull(),
+    endOffset: integer("end_offset").notNull(),
+    /** The digest of the page's text when the quote was taken: a later difference means the evidence no longer holds. */
+    textDigest: text("text_digest").notNull(),
+    createdAt: instant("created_at").notNull().default(now()),
+  },
+  (t) => [index("evidence_business_idx").on(t.businessId), index("evidence_page_idx").on(t.pageId)],
 );
 
 /** One row per profile field per business (latest investigation wins). */
-export const facts = sqliteTable(
+export const facts = pgTable(
   "facts",
   {
+    workspaceId: text("workspace_id").notNull().default(currentWorkspace),
     id: text("id").primaryKey(),
     businessId: text("business_id")
       .notNull()
@@ -279,8 +410,10 @@ export const facts = sqliteTable(
     value: text("value"),
     evidenceQuote: text("evidence_quote"),
     sourceUrl: text("source_url"),
+    /** The exact words this fact rests on and where they are (evidence); null for a fact with no quote (a detected tool, "not found"). */
+    evidenceId: text("evidence_id").references(() => evidence.id, { onDelete: "set null" }),
     method: text("method").notNull(), // detected | ai | manual
-    createdAt: text("created_at").notNull().default(now()),
+    createdAt: instant("created_at").notNull().default(now()),
   },
   (t) => [uniqueIndex("facts_business_key").on(t.businessId, t.key)],
 );
@@ -290,9 +423,10 @@ export const facts = sqliteTable(
  * offering, a described process, an online capability, or a limitation the page
  * itself states. Each one carries a verbatim quote and its page (checked in code).
  */
-export const observations = sqliteTable(
+export const observations = pgTable(
   "observations",
   {
+    workspaceId: text("workspace_id").notNull().default(currentWorkspace),
     id: text("id").primaryKey(),
     businessId: text("business_id")
       .notNull()
@@ -304,14 +438,16 @@ export const observations = sqliteTable(
     statement: text("statement").notNull(),
     evidenceQuote: text("evidence_quote").notNull(),
     sourceUrl: text("source_url").notNull(),
-    createdAt: text("created_at").notNull().default(now()),
+    evidenceId: text("evidence_id").references(() => evidence.id, { onDelete: "set null" }),
+    createdAt: instant("created_at").notNull().default(now()),
   },
   (t) => [uniqueIndex("observations_business_ref").on(t.businessId, t.ref)],
 );
 
-export const opportunities = sqliteTable(
+export const opportunities = pgTable(
   "opportunities",
   {
+    workspaceId: text("workspace_id").notNull().default(currentWorkspace),
     id: text("id").primaryKey(),
     investigationId: text("investigation_id")
       .notNull()
@@ -348,7 +484,7 @@ export const opportunities = sqliteTable(
     /** existing | new_for_customers | internal (see SOLUTION_SCOPES); null on ideas from before this was recorded. */
     scope: text("scope"),
     promptVersion: text("prompt_version"),
-    createdAt: text("created_at").notNull().default(now()),
+    createdAt: instant("created_at").notNull().default(now()),
   },
   (t) => [index("opportunities_business_idx").on(t.businessId), index("opportunities_category_idx").on(t.category)],
 );
@@ -361,14 +497,14 @@ export type ScoreBreakdown = {
 
 // ----------------------------------------------------------------- outreach
 /** A batch of outreach emails reviewed and sent together. One is open at a time; sending closes it. */
-export const campaigns = sqliteTable("campaigns", {
+export const campaigns = pgTable("campaigns", {
   id: text("id").primaryKey(),
-  workspaceId: text("workspace_id").notNull().default(FIRST_WORKSPACE_ID),
+  workspaceId: text("workspace_id").notNull().default(currentWorkspace),
   name: text("name").notNull(),
   status: text("status").notNull().default("open"), // open | sending | sent
-  createdAt: text("created_at").notNull().default(now()),
-  sentAt: text("sent_at"),
-});
+  createdAt: instant("created_at").notNull().default(now()),
+  sentAt: instant("sent_at"),
+}, (t) => [index("campaigns_ws_created_idx").on(t.workspaceId, t.createdAt)]);
 
 export type DraftIssue = { severity: "block" | "warn"; code: string; message: string };
 /** Result of the quality checks on one email: fixed checks in code plus the independent claim check. */
@@ -376,9 +512,15 @@ export type DraftValidation = {
   passed: boolean;
   issues: DraftIssue[];
   /** Every statement about the recipient the checker found, and whether the evidence supports it. */
-  statements?: { text: string; verdict: "supported" | "hypothesis" | "unsupported"; evidence: string[] }[];
+  statements?: { text: string; verdict: "supported" | "hypothesis" | "unsupported" | "overstated"; evidence: string[] }[];
   checkedBy?: string | null;
   checkedAt: string;
+  /** What produced this result: the writer's and the checker's instructions, the answer shapes and the fixed checks, by version. */
+  versions?: { prompt: string; checkPrompt: string; schema: string; validator: string };
+  /** How long the independent check took, in milliseconds; absent when it did not run. */
+  checkMs?: number;
+  /** Why the independent check gave no verdict, when it did not: the email is then held for a person. */
+  checkFailure?: "unavailable" | "refused" | "budget" | "malformed" | null;
   /** The operator approved the email although a check failed. */
   overridden?: boolean;
 };
@@ -387,9 +529,10 @@ export type DraftValidation = {
  * One outbound email per business and step (0 = first email, 1 = follow-up).
  * status: needs_review | ready | approved | excluded | queued | sending | sent | failed | bounced | archived
  */
-export const outreachDrafts = sqliteTable(
+export const outreachDrafts = pgTable(
   "outreach_drafts",
   {
+    workspaceId: text("workspace_id").notNull().default(currentWorkspace),
     id: text("id").primaryKey(),
     businessId: text("business_id")
       .notNull()
@@ -400,41 +543,73 @@ export const outreachDrafts = sqliteTable(
     toEmail: text("to_email"),
     subject: text("subject"),
     body: text("body").notNull(),
-    claims: json<{ text: string; factKeys: string[] }[]>("claims").notNull(),
+    /**
+     * Every statement about the recipient, with where it sits in the body (start inclusive, end exclusive, in
+     * UTF-16 code units of the body as stored) and the evidence it rests on.
+     */
+    claims: json<{ text: string; factKeys: string[]; start?: number; end?: number; evidenceIds?: string[] }[]>("claims").notNull(),
     warnings: json<string[]>("warnings").notNull(),
     status: text("status").notNull().default("draft"),
-    editedByUser: integer("edited_by_user", { mode: "boolean" }).notNull().default(false),
+    editedByUser: boolean("edited_by_user").notNull().default(false),
     model: text("model"),
     campaignId: text("campaign_id").references(() => campaigns.id, { onDelete: "set null" }),
     /** Which email of the conversation this is: see src/lib/outreach/steps.ts (0 first, 1 follow-up, 2 last note, 3 check-back, 9 answer to a reply). */
     step: integer("step").notNull().default(0),
     /** Who approved it for sending: "operator" or "autopilot". Null = not approved yet, or approved before this was recorded (the operator). */
     approvedBy: text("approved_by"),
+    /**
+     * What exactly was approved: a digest of the recipient, the subject, the text, the step, the offer version and
+     * the evidence (src/lib/outreach/decision.ts). At the moment of sending it is computed again: an email that is
+     * no longer the one that was approved does not go out.
+     */
+    approvedDigest: text("approved_digest"),
+    /**
+     * What is known about the email on its way: pending | held | dispatching | accepted | rejected | bounced |
+     * canceled | unknown. "accepted" means the mail server took it, not that it arrived. "unknown" means an
+     * attempt ended without an answer: it is looked up in the Sent folder and never sent again on a guess.
+     */
+    delivery: text("delivery"),
     /** The reply this email answers (step 9 only). No foreign key: the tables refer to each other. */
     inboundId: text("inbound_id"),
     validation: json<DraftValidation>("validation"),
-    costUsd: real("cost_usd").notNull().default(0),
+    costUsd: usd("cost_usd").notNull().default(0),
     promptVersion: text("prompt_version"),
+    /** The version of the offer this email was written for (offer_versions). */
+    offerVersionId: text("offer_version_id"),
     /** RFC Message-ID assigned before the first send attempt: the anchor for "never send twice" and for matching replies. */
     messageId: text("message_id"),
     /** Message-ID of the email this one continues (a follow-up threads under the first email). */
     inReplyTo: text("in_reply_to"),
-    scheduledAt: text("scheduled_at"),
-    sentAt: text("sent_at"),
+    scheduledAt: instant("scheduled_at"),
+    sentAt: instant("sent_at"),
     attempts: integer("attempts").notNull().default(0),
     /** The address this email went out from (set at the first attempt), so the conversation stays in one mailbox. */
     sentFrom: text("sent_from"),
     lastError: text("last_error"),
-    createdAt: text("created_at").notNull().default(now()),
-    updatedAt: text("updated_at").notNull().default(now()),
+    createdAt: instant("created_at").notNull().default(now()),
+    updatedAt: instant("updated_at").notNull().default(now()),
   },
-  (t) => [index("outreach_business_idx").on(t.businessId), index("outreach_status_idx").on(t.status), uniqueIndex("outreach_message_id_idx").on(t.messageId)],
+  (t) => [
+    index("outreach_business_idx").on(t.businessId),
+    // What is due to go out, and what waits for review: by status, soonest first.
+    index("outreach_ws_status_scheduled_idx").on(t.workspaceId, t.status, t.scheduledAt),
+    index("outreach_campaign_idx").on(t.campaignId),
+    // "Was this address written to already?" and "how many went out today?"
+    index("outreach_ws_to_email_idx").on(t.workspaceId, t.toEmail),
+    index("outreach_ws_sent_idx").on(t.workspaceId, t.sentAt),
+    // One logical send per business and step: two emails of the same step can never both be on their way or
+    // out, whatever queued them (an answer to a reply is one per reply, see the index below).
+    uniqueIndex("outreach_one_send_per_step_idx").on(t.workspaceId, t.businessId, t.step).where(sql`status in ('queued', 'sending', 'sent') and step <> 9`),
+    uniqueIndex("outreach_one_answer_per_reply_idx").on(t.workspaceId, t.inboundId).where(sql`status in ('queued', 'sending', 'sent') and step = 9 and inbound_id is not null`),
+    uniqueIndex("outreach_ws_message_id_idx").on(t.workspaceId, t.messageId),
+  ],
 );
 
 /** Append-only log of everything that happens to an outbound email: queued, attempt, sent, failed, bounced, reconciled, cancelled. */
-export const emailEvents = sqliteTable(
+export const emailEvents = pgTable(
   "email_events",
   {
+    workspaceId: text("workspace_id").notNull().default(currentWorkspace),
     id: text("id").primaryKey(),
     draftId: text("draft_id")
       .notNull()
@@ -444,7 +619,7 @@ export const emailEvents = sqliteTable(
       .references(() => businesses.id, { onDelete: "cascade" }),
     type: text("type").notNull(),
     detail: json<Record<string, unknown>>("detail"),
-    createdAt: text("created_at").notNull().default(now()),
+    createdAt: instant("created_at").notNull().default(now()),
   },
   (t) => [index("email_events_draft_idx").on(t.draftId)],
 );
@@ -454,9 +629,10 @@ export const emailEvents = sqliteTable(
  * to an email this app sent are stored; the rest of the mailbox is never kept.
  * The original text is preserved; the classification can be corrected.
  */
-export const inboundEmails = sqliteTable(
+export const inboundEmails = pgTable(
   "inbound_emails",
   {
+    workspaceId: text("workspace_id").notNull().default(currentWorkspace),
     id: text("id").primaryKey(),
     businessId: text("business_id")
       .notNull()
@@ -468,7 +644,7 @@ export const inboundEmails = sqliteTable(
     fromName: text("from_name"),
     subject: text("subject"),
     bodyText: text("body_text").notNull(),
-    receivedAt: text("received_at").notNull(),
+    receivedAt: instant("received_at").notNull(),
     kind: text("kind").notNull().default("reply"), // reply | auto_reply | bounce
     /** thread = reply headers point at our email; address = same sender address only (probable). */
     matchedBy: text("matched_by").notNull().default("thread"),
@@ -478,10 +654,10 @@ export const inboundEmails = sqliteTable(
     classificationSummary: text("classification_summary"),
     classifiedBy: text("classified_by"), // model name | rules | operator
     suggestedReply: text("suggested_reply"),
-    handledAt: text("handled_at"),
-    createdAt: text("created_at").notNull().default(now()),
+    handledAt: instant("handled_at"),
+    createdAt: instant("created_at").notNull().default(now()),
   },
-  (t) => [uniqueIndex("inbound_message_id_idx").on(t.messageId), index("inbound_business_idx").on(t.businessId)],
+  (t) => [uniqueIndex("inbound_ws_message_id_idx").on(t.workspaceId, t.messageId), index("inbound_business_idx").on(t.businessId), index("inbound_draft_idx").on(t.draftId), index("inbound_ws_received_idx").on(t.workspaceId, t.receivedAt)],
 );
 
 /** Addresses and domains that must never be emailed: opt-outs, hard bounces, manual entries. Checked before every send. */
@@ -490,11 +666,11 @@ export const inboundEmails = sqliteTable(
  * are gone; this is what is remembered so a later search or import leaves the
  * same business out (matched by listing id, website, phone, or name and city).
  */
-export const removedBusinesses = sqliteTable(
+export const removedBusinesses = pgTable(
   "removed_businesses",
   {
     id: text("id").primaryKey(),
-    workspaceId: text("workspace_id").notNull().default(FIRST_WORKSPACE_ID),
+    workspaceId: text("workspace_id").notNull().default(currentWorkspace),
     name: text("name").notNull(),
     nameNormalized: text("name_normalized").notNull(),
     city: text("city"),
@@ -505,31 +681,35 @@ export const removedBusinesses = sqliteTable(
     /** The research outcome at the time it was removed, for the record. */
     verdict: text("verdict"),
     note: text("note"),
-    removedAt: text("removed_at").notNull().default(now()),
+    removedAt: instant("removed_at").notNull().default(now()),
   },
-  (t) => [index("removed_domain_idx").on(t.websiteDomain), index("removed_name_idx").on(t.nameNormalized)],
+  (t) => [index("removed_ws_domain_idx").on(t.workspaceId, t.websiteDomain), index("removed_ws_name_idx").on(t.workspaceId, t.nameNormalized)],
 );
 
-export const suppressions = sqliteTable("suppressions", {
-  id: text("id").primaryKey(),
-  workspaceId: text("workspace_id").notNull().default(FIRST_WORKSPACE_ID),
-  /** Lower-case email address, or a bare domain. */
-  value: text("value").notNull().unique(),
-  kind: text("kind").notNull().default("email"), // email | domain
-  reason: text("reason").notNull(), // unsubscribed | bounced | declined | manual
-  note: text("note"),
-  createdAt: text("created_at").notNull().default(now()),
-});
+export const suppressions = pgTable(
+  "suppressions",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: text("workspace_id").notNull().default(currentWorkspace),
+    /** Lower-case email address, or a bare domain. Unique within its workspace: each keeps its own list. */
+    value: text("value").notNull(),
+    kind: text("kind").notNull().default("email"), // email | domain
+    reason: text("reason").notNull(), // unsubscribed | bounced | declined | manual
+    note: text("note"),
+    createdAt: instant("created_at").notNull().default(now()),
+  },
+  (t) => [uniqueIndex("suppressions_ws_value_idx").on(t.workspaceId, t.value)],
+);
 
 /** Operator settings (sender identity, limits, automation). Secrets stay in the environment, never here. */
 /** Settings and small pieces of state, one set per workspace: who the emails come from is each customer's own. */
-export const settings = sqliteTable(
+export const settings = pgTable(
   "settings",
   {
-    workspaceId: text("workspace_id").notNull().default(FIRST_WORKSPACE_ID),
+    workspaceId: text("workspace_id").notNull().default(currentWorkspace),
     key: text("key").notNull(),
     value: json<unknown>("value"),
-    updatedAt: text("updated_at").notNull().default(now()),
+    updatedAt: instant("updated_at").notNull().default(now()),
   },
   (t) => [primaryKey({ columns: [t.workspaceId, t.key] })],
 );
@@ -539,7 +719,7 @@ export const settings = sqliteTable(
  * one marked as default; a follow-up or an answer goes out from the address the conversation started from.
  * The password is an app password, stored encrypted (src/lib/secret-box.ts) and never sent to the browser.
  */
-export const mailboxes = sqliteTable(
+export const mailboxes = pgTable(
   "mailboxes",
   {
     id: text("id").primaryKey(),
@@ -549,20 +729,26 @@ export const mailboxes = sqliteTable(
     address: text("address").notNull(),
     user: text("user").notNull(),
     passwordEnc: text("password_enc").notNull(),
+    /**
+     * While one process renews a sign-in token for this mailbox, nobody else does (a lease, not a lock: no
+     * transaction is held open while Microsoft is asked). Past this moment the lease is free again.
+     */
+    tokenLeaseUntil: instant("token_lease_until"),
     smtpHost: text("smtp_host").notNull(),
     smtpPort: integer("smtp_port").notNull(),
     imapHost: text("imap_host").notNull(),
     imapPort: integer("imap_port").notNull(),
     /** The one new emails are sent from. At most one per workspace. */
-    isDefault: integer("is_default", { mode: "boolean" }).notNull().default(false),
-    createdAt: text("created_at").notNull().default(now()),
-    updatedAt: text("updated_at").notNull().default(now()),
+    isDefault: boolean("is_default").notNull().default(false),
+    createdAt: instant("created_at").notNull().default(now()),
+    updatedAt: instant("updated_at").notNull().default(now()),
   },
   (t) => [uniqueIndex("mailboxes_workspace_address_idx").on(t.workspaceId, t.address)],
 );
 
 // ----------------------------------------------------------------- pipeline
-export const prospects = sqliteTable("prospects", {
+export const prospects = pgTable("prospects", {
+  workspaceId: text("workspace_id").notNull().default(currentWorkspace),
   businessId: text("business_id")
     .primaryKey()
     .references(() => businesses.id, { onDelete: "cascade" }),
@@ -570,7 +756,7 @@ export const prospects = sqliteTable("prospects", {
   stage: text("stage").notNull().default("lead"),
   priority: text("priority").notNull().default("normal"),
   nextAction: text("next_action"),
-  nextActionAt: text("next_action_at"),
+  nextActionAt: instant("next_action_at"),
   /** Manual order inside a pipeline column (lower first); null = not ordered yet, falls back to priority. */
   position: integer("position"),
   /**
@@ -581,15 +767,16 @@ export const prospects = sqliteTable("prospects", {
   /** The last planned action the operator ticked off, so the same one is not planned again. */
   nextActionDone: text("next_action_done"),
   /** Nothing is written to this business on its own before this moment (an out-of-office reply sets it). */
-  holdUntil: text("hold_until"),
+  holdUntil: instant("hold_until"),
   /** They said "not now": a check-back email is written when this moment comes. */
-  recontactAt: text("recontact_at"),
-  updatedAt: text("updated_at").notNull().default(now()),
-});
+  recontactAt: instant("recontact_at"),
+  updatedAt: instant("updated_at").notNull().default(now()),
+}, (t) => [index("prospects_ws_stage_position_idx").on(t.workspaceId, t.stage, t.position), index("prospects_ws_next_action_idx").on(t.workspaceId, t.nextActionAt)]);
 
-export const activities = sqliteTable(
+export const activities = pgTable(
   "activities",
   {
+    workspaceId: text("workspace_id").notNull().default(currentWorkspace),
     id: text("id").primaryKey(),
     businessId: text("business_id")
       .notNull()
@@ -597,14 +784,15 @@ export const activities = sqliteTable(
     type: text("type").notNull(),
     content: text("content").notNull(),
     metadata: json<Record<string, unknown>>("metadata"),
-    createdAt: text("created_at").notNull().default(now()),
+    createdAt: instant("created_at").notNull().default(now()),
   },
-  (t) => [index("activities_business_idx").on(t.businessId)],
+  (t) => [index("activities_business_created_idx").on(t.businessId, t.createdAt)],
 );
 
-export const validationSignals = sqliteTable(
+export const validationSignals = pgTable(
   "validation_signals",
   {
+    workspaceId: text("workspace_id").notNull().default(currentWorkspace),
     id: text("id").primaryKey(),
     businessId: text("business_id")
       .notNull()
@@ -612,17 +800,17 @@ export const validationSignals = sqliteTable(
     opportunityCategory: text("opportunity_category").notNull(),
     signalType: text("signal_type").notNull(),
     notes: text("notes"),
-    createdAt: text("created_at").notNull().default(now()),
+    createdAt: instant("created_at").notNull().default(now()),
   },
   (t) => [index("validation_category_idx").on(t.opportunityCategory)],
 );
 
 // --------------------------------------------------------------------- jobs
-export const jobs = sqliteTable(
+export const jobs = pgTable(
   "jobs",
   {
     id: text("id").primaryKey(),
-    workspaceId: text("workspace_id").notNull().default(FIRST_WORKSPACE_ID),
+    workspaceId: text("workspace_id").notNull().default(currentWorkspace),
     type: text("type").notNull(),
     payload: json<Record<string, unknown>>("payload").notNull(),
     idempotencyKey: text("idempotency_key"),
@@ -631,18 +819,19 @@ export const jobs = sqliteTable(
     maxAttempts: integer("max_attempts").notNull().default(3),
     error: text("error"),
     progress: json<{ message?: string; done?: number; total?: number }>("progress"),
-    scheduledAt: text("scheduled_at").notNull().default(now()),
-    startedAt: text("started_at"),
-    finishedAt: text("finished_at"),
+    scheduledAt: instant("scheduled_at").notNull().default(now()),
+    startedAt: instant("started_at"),
+    finishedAt: instant("finished_at"),
     lockedBy: text("locked_by"),
-    createdAt: text("created_at").notNull().default(now()),
+    createdAt: instant("created_at").notNull().default(now()),
   },
-  (t) => [uniqueIndex("jobs_idempotency_idx").on(t.idempotencyKey), index("jobs_status_idx").on(t.status, t.scheduledAt)],
+  // Due work is claimed across workspaces by status and time; a workspace lists its own jobs newest first.
+  (t) => [uniqueIndex("jobs_ws_idempotency_idx").on(t.workspaceId, t.idempotencyKey), index("jobs_status_idx").on(t.status, t.scheduledAt), index("jobs_ws_created_idx").on(t.workspaceId, t.createdAt)],
 );
 
-export const aiUsage = sqliteTable("ai_usage", {
+export const aiUsage = pgTable("ai_usage", {
   id: text("id").primaryKey(),
-  workspaceId: text("workspace_id").notNull().default(FIRST_WORKSPACE_ID),
+  workspaceId: text("workspace_id").notNull().default(currentWorkspace),
   stage: text("stage").notNull(),
   model: text("model").notNull(),
   businessId: text("business_id"),
@@ -650,9 +839,9 @@ export const aiUsage = sqliteTable("ai_usage", {
   outputTokens: integer("output_tokens").notNull(),
   cacheReadTokens: integer("cache_read_tokens").notNull().default(0),
   cacheWriteTokens: integer("cache_write_tokens").notNull().default(0),
-  estimatedCostUsd: real("estimated_cost_usd").notNull(),
-  createdAt: text("created_at").notNull().default(now()),
-});
+  estimatedCostUsd: usd("estimated_cost_usd").notNull(),
+  createdAt: instant("created_at").notNull().default(now()),
+}, (t) => [index("ai_usage_ws_created_idx").on(t.workspaceId, t.createdAt)]);
 
 /** Cached discovery pulls from bulk open data (Overture): one row per release × area × category set, 30-day TTL. */
 /**
@@ -661,7 +850,7 @@ export const aiUsage = sqliteTable("ai_usage", {
  * Raw provider data is kept verbatim (provenance); normalized columns serve
  * search and deduplication.
  */
-export const sourcePlaces = sqliteTable(
+export const sourcePlaces = pgTable(
   "source_places",
   {
     id: text("id").primaryKey(),
@@ -692,13 +881,13 @@ export const sourcePlaces = sqliteTable(
     confidence: real("confidence"),
     sourceUrl: text("source_url"),
     raw: json<Record<string, unknown>>("raw"),
-    fetchedAt: text("fetched_at").notNull().default(now()),
+    fetchedAt: instant("fetched_at").notNull().default(now()),
   },
   (t) => [uniqueIndex("source_places_provider_pid").on(t.provider, t.providerId), index("source_places_cell_idx").on(t.provider, t.cell), index("source_places_latlon_idx").on(t.lat, t.lon), index("source_places_domain_idx").on(t.websiteDomain), index("source_places_name_idx").on(t.nameNormalized)],
 );
 
 /** Which (provider, industry, cell) combinations are cached, from which release, when, and how many rows. */
-export const sourceCells = sqliteTable(
+export const sourceCells = pgTable(
   "source_cells",
   {
     id: text("id").primaryKey(),
@@ -709,7 +898,7 @@ export const sourceCells = sqliteTable(
     release: text("release").notNull(),
     rowCount: integer("row_count").notNull().default(0),
     durationMs: integer("duration_ms"),
-    fetchedAt: text("fetched_at").notNull().default(now()),
+    fetchedAt: instant("fetched_at").notNull().default(now()),
   },
   (t) => [uniqueIndex("source_cells_key").on(t.provider, t.scope, t.cell)],
 );
@@ -719,9 +908,10 @@ export const sourceCells = sqliteTable(
  * before anything is saved as a business. Keeps every contributing source,
  * the match reason and confidence, and the saved business when one exists.
  */
-export const searchCandidates = sqliteTable(
+export const searchCandidates = pgTable(
   "search_candidates",
   {
+    workspaceId: text("workspace_id").notNull().default(currentWorkspace),
     id: text("id").primaryKey(),
     searchId: text("search_id")
       .notNull()
@@ -763,44 +953,44 @@ export const searchCandidates = sqliteTable(
     savedVia: text("saved_via"),
     /** Why the candidate was set aside by the search filters (closed, chain, no phone…); null = listed. */
     skippedReason: text("skipped_reason"),
-    createdAt: text("created_at").notNull().default(now()),
+    createdAt: instant("created_at").notNull().default(now()),
   },
   (t) => [index("search_candidates_search_idx").on(t.searchId, t.rank), index("search_candidates_business_idx").on(t.businessId)],
 );
 
-export const placeCache = sqliteTable("place_cache", {
+export const placeCache = pgTable("place_cache", {
   key: text("key").primaryKey(),
   release: text("release").notNull(),
   rows: json<Record<string, unknown>[]>("rows").notNull(),
   rowCount: integer("row_count").notNull().default(0),
   durationMs: integer("duration_ms"),
-  createdAt: text("created_at").notNull().default(now()),
+  createdAt: instant("created_at").notNull().default(now()),
 });
 
 /** Cached responses of metered providers (Serper pages), keyed by the exact request. */
-export const providerCache = sqliteTable("provider_cache", {
+export const providerCache = pgTable("provider_cache", {
   key: text("key").primaryKey(),
   provider: text("provider").notNull(),
   value: json<Record<string, unknown>>("value").notNull(),
-  fetchedAt: text("fetched_at").notNull().default(now()),
+  fetchedAt: instant("fetched_at").notNull().default(now()),
 });
 
 /** Metered calls per provider and UTC month (budget guard). */
-export const providerUsage = sqliteTable(
+export const providerUsage = pgTable(
   "provider_usage",
   {
     provider: text("provider").notNull(),
     period: text("period").notNull(),
     used: integer("used").notNull().default(0),
-    updatedAt: text("updated_at").notNull().default(now()),
+    updatedAt: instant("updated_at").notNull().default(now()),
   },
   (t) => [primaryKey({ columns: [t.provider, t.period] })],
 );
 
-export const geocodeCache = sqliteTable("geocode_cache", {
+export const geocodeCache = pgTable("geocode_cache", {
   key: text("key").primaryKey(),
   value: json<Record<string, unknown>>("value").notNull(),
-  createdAt: text("created_at").notNull().default(now()),
+  createdAt: instant("created_at").notNull().default(now()),
 });
 
 /**
@@ -808,80 +998,54 @@ export const geocodeCache = sqliteTable("geocode_cache", {
  * account but no workspace yet (each user gets their own in a later stage).
  * The password is stored only as a salted scrypt hash.
  */
-export const users = sqliteTable(
+export const users = pgTable(
   "users",
   {
     id: text("id").primaryKey(),
-    workspaceId: text("workspace_id").notNull().default(FIRST_WORKSPACE_ID),
+    workspaceId: text("workspace_id").notNull().default(currentWorkspace),
     email: text("email").notNull(),
     name: text("name").notNull().default(""),
-    passwordHash: text("password_hash").notNull(),
     role: text("role").notNull().default("member"),
-    createdAt: text("created_at").notNull(),
-    lastLoginAt: text("last_login_at"),
-    /** When the person showed the address is theirs (a link sent to it, or Google or Microsoft vouching for it). Null = not yet. */
-    emailVerifiedAt: text("email_verified_at"),
+    createdAt: instant("created_at").notNull().default(now()),
+    /** Whether the person showed the address is theirs (Better Auth's own field; decision D79). */
+    emailVerified: boolean("email_verified").notNull().default(false),
+    image: text("image"),
+    updatedAt: instant("updated_at").notNull().default(now()),
+    lastLoginAt: instant("last_login_at"),
   },
-  (t) => [uniqueIndex("users_email_idx").on(t.email)],
+  (t) => [uniqueIndex("users_email_idx").on(t.email), index("users_workspace_idx").on(t.workspaceId)],
 );
-
-/** One row per signed-in browser. The cookie holds the id, signed; deleting the row signs that browser out. */
-export const sessions = sqliteTable(
-  "sessions",
-  {
-    id: text("id").primaryKey(),
-    userId: text("user_id")
-      .notNull()
-      .references(() => users.id, { onDelete: "cascade" }),
-    createdAt: text("created_at").notNull(),
-    expiresAt: text("expires_at").notNull(),
-  },
-  (t) => [index("sessions_user_idx").on(t.userId)],
-);
-
-/**
- * A link to choose a new password, sent to an account's own address. Only a hash of the link's secret is
- * kept, so reading this table opens no account; a link works once and for an hour.
- */
-export const passwordResets = sqliteTable(
-  "password_resets",
-  {
-    /** SHA-256 of the secret in the link. */
-    id: text("id").primaryKey(),
-    userId: text("user_id")
-      .notNull()
-      .references(() => users.id, { onDelete: "cascade" }),
-    createdAt: text("created_at").notNull(),
-    expiresAt: text("expires_at").notNull(),
-    usedAt: text("used_at"),
-  },
-  (t) => [index("password_resets_user_idx").on(t.userId)],
-);
-
-/** A link that confirms an account's email address, sent to that address. Only a hash of its secret is kept; it works once and for a day. */
-export const emailVerifications = sqliteTable(
-  "email_verifications",
-  {
-    /** SHA-256 of the secret in the link. */
-    id: text("id").primaryKey(),
-    userId: text("user_id")
-      .notNull()
-      .references(() => users.id, { onDelete: "cascade" }),
-    createdAt: text("created_at").notNull(),
-    expiresAt: text("expires_at").notNull(),
-    usedAt: text("used_at"),
-  },
-  (t) => [index("email_verifications_user_idx").on(t.userId)],
-);
-
 
 /** One workspace per customer: the owner of a set of businesses, emails and settings. */
-export const workspaces = sqliteTable("workspaces", {
+export const workspaces = pgTable("workspaces", {
   id: text("id").primaryKey(),
   name: text("name").notNull().default(""),
   /** What the workspace may use each month (a key of PLANS in src/lib/usage/plans.ts). */
   plan: text("plan").notNull().default("trial"),
-  createdAt: text("created_at").notNull(),
+  /**
+   * The payment provider's own id for this workspace as a customer, once it has one. A billing event is
+   * applied only to the workspace that holds the customer it names (src/lib/billing).
+   */
+  billingCustomerId: text("billing_customer_id").unique(),
+  /** When the event that last set the plan was made at the provider: an older event arriving later changes nothing. */
+  planEventAt: instant("plan_event_at"),
+  createdAt: instant("created_at").notNull(),
+});
+
+/**
+ * Every event a payment provider has sent, by the provider's own id for it: the same event arriving twice
+ * is applied once. Product-level bookkeeping: read and written in the system scope only.
+ */
+export const billingEvents = pgTable("billing_events", {
+  id: text("id").primaryKey(),
+  provider: text("provider").notNull(),
+  type: text("type").notNull(),
+  workspaceId: text("workspace_id"),
+  /** When the provider made the event. */
+  createdAt: instant("created_at").notNull(),
+  receivedAt: instant("received_at").notNull().default(now()),
+  /** applied | ignored_older | ignored_unknown_customer | ignored_type | ignored_plan */
+  outcome: text("outcome").notNull(),
 });
 
 /**
@@ -889,14 +1053,133 @@ export const workspaces = sqliteTable("workspaces", {
  * researched, emails written, search credits spent. One row per workspace, month and metric, counted up in a
  * single statement. Plan limits are checked against it; the owner reads it to see what each customer costs.
  */
-export const workspaceUsage = sqliteTable(
+export const workspaceUsage = pgTable(
   "workspace_usage",
   {
     workspaceId: text("workspace_id").notNull(),
     period: text("period").notNull(),
     metric: text("metric").notNull(),
     used: integer("used").notNull().default(0),
-    updatedAt: text("updated_at").notNull().default(now()),
+    updatedAt: instant("updated_at").notNull().default(now()),
   },
   (t) => [primaryKey({ columns: [t.workspaceId, t.period, t.metric] })],
+);
+
+/**
+ * A running worker says so here every few seconds. It belongs to no workspace: the web application reads it
+ * to tell whether background work is being done at all (the System page), and nothing else.
+ */
+export const workerHeartbeats = pgTable("worker_heartbeats", {
+  id: text("id").primaryKey(),
+  startedAt: instant("started_at").notNull(),
+  seenAt: instant("seen_at").notNull(),
+});
+
+/**
+ * The cost ledger (decision D78): one row per paid step, written BEFORE the step. It reserves the most the
+ * step can cost against the budget, and is settled with what it did cost. Amounts are whole numbers:
+ * millionths of a US dollar for AI calls ("usd_micros"), credits for search and website reading.
+ *
+ * status: reserved (the step is under way) | settled (its real cost is known) | released (it was refused
+ * before anything was charged) | unresolved (it may or may not have been charged: nobody knows, so the
+ * reserved amount stays counted until a person decides).
+ */
+export const spendLedger = pgTable(
+  "spend_ledger",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: text("workspace_id").notNull().default(currentWorkspace),
+    /** The identity of the request: a second reservation under the same key is the first one. */
+    requestKey: text("request_key").notNull(),
+    kind: text("kind").notNull(), // ai | search | crawl
+    unit: text("unit").notNull(), // usd_micros | credits
+    /** The month (YYYY-MM, UTC) a renewing budget is counted over; null for an allowance that does not renew. */
+    period: text("period"),
+    provider: text("provider").notNull(),
+    model: text("model"),
+    /** Which price list the amounts were worked out from. */
+    pricingVersion: text("pricing_version").notNull(),
+    /** What the step was for: a business, a search, a job. */
+    runId: text("run_id"),
+    reserved: integer("reserved").notNull(),
+    settled: integer("settled"),
+    status: text("status").notNull().default("reserved"),
+    note: text("note"),
+    createdAt: instant("created_at").notNull().default(now()),
+    settledAt: instant("settled_at"),
+  },
+  (t) => [uniqueIndex("spend_ledger_ws_request_idx").on(t.workspaceId, t.requestKey), index("spend_ledger_budget_idx").on(t.kind, t.period, t.status)],
+);
+
+// ---------------------------------------------------------------- sign-in (Better Auth, decision D79)
+// Accounts, sessions and what proves an address belong to no workspace: they are read to find out which
+// workspace a request acts for. Better Auth reads and writes these tables through its own view of them
+// (src/lib/auth/tables.ts), with real dates where the rest of the application uses ISO strings.
+
+/**
+ * Counters for rate limits, shared by every process (src/lib/rate-limit.ts). Belongs to no workspace: a
+ * key is a keyed hash of what is limited (an address, an account, a path), never the thing itself.
+ */
+export const rateLimits = pgTable("rate_limits", {
+  key: text("key").primaryKey(),
+  windowStart: instant("window_start").notNull().default(now()),
+  count: integer("count").notNull().default(0),
+});
+
+/** One row per signed-in browser. The cookie carries the token, signed; deleting the row signs that browser out. */
+export const authSessions = pgTable(
+  "auth_sessions",
+  {
+    id: text("id").primaryKey(),
+    token: text("token").notNull(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    expiresAt: instant("expires_at").notNull(),
+    ipAddress: text("ip_address"),
+    userAgent: text("user_agent"),
+    createdAt: instant("created_at").notNull().default(now()),
+    updatedAt: instant("updated_at").notNull().default(now()),
+  },
+  (t) => [uniqueIndex("auth_sessions_token_idx").on(t.token), index("auth_sessions_user_idx").on(t.userId)],
+);
+
+/**
+ * How an account can sign in: a password of its own (provider "credential", the password hashed), or an
+ * identity at Google or Microsoft, named by that provider's own id for the person (never by an email address).
+ */
+export const authAccounts = pgTable(
+  "auth_accounts",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    providerId: text("provider_id").notNull(),
+    accountId: text("account_id").notNull(),
+    password: text("password"),
+    accessToken: text("access_token"),
+    refreshToken: text("refresh_token"),
+    idToken: text("id_token"),
+    accessTokenExpiresAt: instant("access_token_expires_at"),
+    refreshTokenExpiresAt: instant("refresh_token_expires_at"),
+    scope: text("scope"),
+    createdAt: instant("created_at").notNull().default(now()),
+    updatedAt: instant("updated_at").notNull().default(now()),
+  },
+  (t) => [uniqueIndex("auth_accounts_identity_idx").on(t.providerId, t.accountId), index("auth_accounts_user_idx").on(t.userId)],
+);
+
+/** Short-lived proofs: the link that confirms an address, the link that sets a new password, the state of a sign-in under way. */
+export const authVerifications = pgTable(
+  "auth_verifications",
+  {
+    id: text("id").primaryKey(),
+    identifier: text("identifier").notNull(),
+    value: text("value").notNull(),
+    expiresAt: instant("expires_at").notNull(),
+    createdAt: instant("created_at").notNull().default(now()),
+    updatedAt: instant("updated_at").notNull().default(now()),
+  },
+  (t) => [index("auth_verifications_identifier_idx").on(t.identifier)],
 );

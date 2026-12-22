@@ -79,8 +79,7 @@ export async function listTodo(now = new Date()): Promise<TodoItem[]> {
     .innerJoin(businesses, eq(businesses.id, prospects.businessId))
     .where(and(eq(businesses.workspaceId, await workspaceId()), sql`${prospects.nextAction} is not null`, notInArray(prospects.stage, ["won", "lost"])))
     .orderBy(sql`${prospects.nextActionAt} is null`, prospects.nextActionAt, sql`case ${prospects.priority} when 'high' then 0 when 'normal' then 1 else 2 end`, businesses.name)
-    .limit(1000)
-    .all();
+    .limit(1000);
   return rows.map(({ key, ...r }) => ({ ...r, action: r.action!, due: dueTag(r.at, now), kind: todoKindOf(key), href: todoHref(r.businessId, key) }));
 }
 

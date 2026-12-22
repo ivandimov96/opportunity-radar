@@ -8,7 +8,7 @@
 import { and, eq, inArray } from "drizzle-orm";
 import { MAX_KINDS, saysEnough, tidyKind } from "./profile-rules";
 import { FIRST_STEP_KEYS, type FirstStep } from "./seller";
-import { getDb } from "@/db/client";
+import { getDb, firstRow } from "@/db/client";
 import { FIRST_WORKSPACE_ID, settings as settingsTable } from "@/db/schema";
 import { getConfig } from "@/lib/config";
 import { nowIso } from "@/lib/ids";
@@ -29,8 +29,12 @@ export interface TargetPlace {
 }
 /** How far around a town a seller may ask to look, and what is taken when they do not say. */
 export const PLACE_RADIUS_KM = { min: 5, max: 200, usual: 25 };
-export const OFFER_KINDS = ["service", "product", "software"] as const;
-export type OfferKind = (typeof OFFER_KINDS)[number] | "";
+export { OFFER_KINDS, OFFER_KIND_LABEL, MAIN_OFFER_ID, MAX_OFFERS, OFFER_NAME_MAX, parseOffers, type Offer, type OfferKind } from "./offers";
+import { OFFER_KINDS, OFFER_NAME_MAX, parseOffers, type Offer, type OfferKind } from "./offers";
+import { HOST_ZONE, validZone } from "@/lib/zoned";
+
+/** The time zone a workspace keeps its hours in: its own setting, or the host's clock. */
+export const zoneOf = (s: { timeZone?: string }): string => validZone(s.timeZone) ?? HOST_ZONE();
 /** How big a business the operator sells to. */
 export const TARGET_SIZES = ["solo", "small", "medium", "large"] as const;
 export type TargetSize = (typeof TARGET_SIZES)[number];
@@ -126,8 +130,12 @@ export interface AppSettings {
   offer: string;
   /** What the customer gets out of it, in their words ("fewer missed calls"). With `offer`, this is what a good fit is judged against. */
   offerResult: string;
-  /** A service, a product or software: it changes how an email speaks of it. Empty = not said. */
+  /** A service, a product, software or advice: it changes how an email speaks of it. Empty = not said. */
   offerKind: OfferKind;
+  /** A short name for the main offer, for the operator's own lists; empty = "Main offer". */
+  offerName: string;
+  /** Other things the operator sells (see `Offer`). A search names the one it is for. */
+  offers: Offer[];
   /** What a first email asks for (src/lib/seller.ts); empty = the default for this seller. */
   firstStep: FirstStep | "";
   /**
@@ -143,6 +151,10 @@ export interface AppSettings {
   targetNeedsPhone: boolean;
   /** What shows that a business is a good fit, in the operator's words. */
   fitSigns: string;
+  /** The kind of seller picked as a head start (src/lib/professions.ts), or empty: it decides which ready-made signs are offered. */
+  profession: string;
+  /** Customers the operator already has, or the kind of company they are: examples of a good fit for the research. Never used in an email. */
+  exampleCustomers: string;
   /** Kinds of business never to find. */
   excludeKinds: string[];
   /** Results and customers the operator can back up; the only source for a claim about past work. */
@@ -160,6 +172,11 @@ export interface AppSettings {
   sendSpacingSeconds: number;
   sendWindowStart: number;
   sendWindowEnd: number;
+  /**
+   * The time zone the sending hours, "today" and "weekdays" are read in: an IANA name ("Europe/Skopje").
+   * Empty = the clock of the computer the app runs on (as it always was).
+   */
+  timeZone: string;
   /** Optional limit: when not empty, only businesses in these ISO countries may be emailed. Empty (the default) = every country. */
   allowedCountries: string[];
   /** Each next email of the sequence is drafted this many working days after the previous one went unanswered (0 = never). */
@@ -252,6 +269,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   offer: "",
   offerResult: "",
   offerKind: "",
+  offerName: "",
+  offers: [],
   firstStep: "",
   targetKinds: [],
   targetPlaces: [],
@@ -259,6 +278,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   targetNeedsWebsite: false,
   targetNeedsPhone: false,
   fitSigns: "",
+  profession: "",
+  exampleCustomers: "",
   excludeKinds: [],
   proofPoints: "",
   bookingLink: "",
@@ -269,6 +290,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   sendSpacingSeconds: 120,
   sendWindowStart: 8,
   sendWindowEnd: 18,
+  timeZone: "",
   allowedCountries: [],
   followUpDays: 5,
   followUpCount: 2,
@@ -296,7 +318,7 @@ const KEYS = Object.keys(DEFAULT_SETTINGS) as (keyof AppSettings)[];
 
 export async function getSettings(): Promise<AppSettings> {
   const db = await getDb();
-  const rows = await db.select().from(settingsTable).where(eq(settingsTable.workspaceId, await workspaceId())).all();
+  const rows = await db.select().from(settingsTable).where(eq(settingsTable.workspaceId, await workspaceId()));
   const out: Record<string, unknown> = { ...DEFAULT_SETTINGS };
   for (const r of rows) {
     if (!(r.key in DEFAULT_SETTINGS)) continue;
@@ -305,7 +327,7 @@ export async function getSettings(): Promise<AppSettings> {
     const v = r.value;
     // A stored value of the wrong type (a hand-edited row) falls back to the default.
     const ok = key === "replyRules" ? parseReplyRules(v) !== null : key === "monthlyAiBudgetUsd" ? v === null || typeof v === "number" : key === "sendMode" ? SEND_MODES.includes(v as SendMode) : v !== null && typeof v === typeof def && Array.isArray(v) === Array.isArray(def);
-    if (ok) out[key] = key === "searchTargets" ? parseSearchTargets(v) : key === "replyRules" ? parseReplyRules(v) : key === "targetPlaces" ? parseTargetPlaces(v) : v;
+    if (ok) out[key] = key === "searchTargets" ? parseSearchTargets(v) : key === "replyRules" ? parseReplyRules(v) : key === "targetPlaces" ? parseTargetPlaces(v) : key === "offers" ? parseOffers(v) : v;
   }
   return out as unknown as AppSettings;
 }
@@ -316,9 +338,10 @@ const clampInt = (v: unknown, min: number, max: number, fallback: number) => {
 };
 
 /** Validates and stores a partial update; returns the full settings afterwards. */
-export async function saveSettings(patch: Partial<Record<keyof AppSettings, unknown>>): Promise<AppSettings> {
+export async function saveSettings(patch: Partial<Record<keyof AppSettings, unknown>>, actor = "owner"): Promise<AppSettings> {
   const db = await getDb();
   const ws = await workspaceId();
+  const modeBefore = "sendMode" in patch ? (await getSettings()).sendMode : null;
   const clean: Partial<Record<keyof AppSettings, unknown>> = {};
   for (const key of KEYS) {
     if (!(key in patch)) continue;
@@ -329,6 +352,10 @@ export async function saveSettings(patch: Partial<Record<keyof AppSettings, unkn
         break;
       case "sendSpacingSeconds":
         clean[key] = clampInt(v, 20, 3600, DEFAULT_SETTINGS.sendSpacingSeconds);
+        break;
+      case "timeZone":
+        // A name the platform knows, or empty: anything else is not a time zone and is not kept.
+        clean[key] = validZone(String(v ?? "")) ?? "";
         break;
       case "sendWindowStart":
         clean[key] = clampInt(v, 0, 23, DEFAULT_SETTINGS.sendWindowStart);
@@ -377,6 +404,12 @@ export async function saveSettings(patch: Partial<Record<keyof AppSettings, unkn
       case "offerKind":
         clean[key] = (OFFER_KINDS as readonly string[]).includes(String(v)) ? v : "";
         break;
+      case "offers":
+        clean[key] = parseOffers(v);
+        break;
+      case "offerName":
+        clean[key] = String(v ?? "").replace(/\s+/g, " ").trim().slice(0, OFFER_NAME_MAX);
+        break;
       case "targetNeedsWebsite":
       case "targetNeedsPhone":
         clean[key] = v === true || v === "on" || v === "true";
@@ -415,9 +448,17 @@ export async function saveSettings(patch: Partial<Record<keyof AppSettings, unkn
     }
   }
   for (const [key, value] of Object.entries(clean)) {
-    await db.insert(settingsTable).values({ workspaceId: ws, key, value, updatedAt: nowIso() }).onConflictDoUpdate({ target: [settingsTable.workspaceId, settingsTable.key], set: { value, updatedAt: nowIso() } }).run();
+    await db.insert(settingsTable).values({ workspaceId: ws, key, value, updatedAt: nowIso() }).onConflictDoUpdate({ target: [settingsTable.workspaceId, settingsTable.key], set: { value, updatedAt: nowIso() } });
   }
-  return getSettings();
+  const saved = await getSettings();
+  // Choosing a mode that sends on its own is the owner's go-ahead for it, recorded with its date and its end
+  // (src/lib/outreach/authorization.ts); going back to sending by hand takes it back.
+  if (modeBefore !== null && saved.sendMode !== modeBefore) {
+    const { authorizeAutomatic, revokeAutomatic } = await import("@/lib/outreach/authorization");
+    if (saved.sendMode === "manual") await revokeAutomatic(actor);
+    else await authorizeAutomatic(actor, saved.sendMode, saved.dailySendCap);
+  }
+  return saved;
 }
 
 /**
@@ -430,6 +471,12 @@ export function searchTargetsOf(s: Pick<AppSettings, "targetKinds" | "targetPlac
   // Kind by kind inside a place, so the first place is covered for everything before the next one starts.
   for (const p of s.targetPlaces) for (const what of s.targetKinds) out.push({ what, country: p.country, region: p.region, ...(p.city ? { city: p.city, radiusKm: p.radiusKm ?? PLACE_RADIUS_KM.usual } : {}) });
   return out;
+}
+
+/** Everything the operator sells, the main offer of the profile first: what a search can be started for. */
+export function offersOf(s: Pick<AppSettings, "offer" | "offerResult" | "offerKind" | "offerName" | "firstStep" | "fitSigns" | "proofPoints" | "offers">): Offer[] {
+  const main: Offer = { id: "main", name: s.offerName || "Main offer", offer: s.offer, result: s.offerResult, kind: s.offerKind, firstStep: s.firstStep, fitSigns: s.fitSigns, proof: s.proofPoints };
+  return [main, ...s.offers];
 }
 
 /**
@@ -451,7 +498,7 @@ export function profileGaps(s: AppSettings): { send: string[]; search: string[] 
 export async function resetSettings(keys: (keyof AppSettings)[]): Promise<AppSettings> {
   const db = await getDb();
   const names = keys.filter((k) => KEYS.includes(k));
-  if (names.length) await db.delete(settingsTable).where(and(eq(settingsTable.workspaceId, await workspaceId()), inArray(settingsTable.key, names))).run();
+  if (names.length) await db.delete(settingsTable).where(and(eq(settingsTable.workspaceId, await workspaceId()), inArray(settingsTable.key, names)));
   return getSettings();
 }
 
@@ -474,10 +521,10 @@ export async function monthlyAiBudgetUsd(): Promise<number> {
 /** Small pieces of system state kept beside the settings (the inbox cursor). Not operator settings. */
 export async function getState<T>(key: string): Promise<T | null> {
   const db = await getDb();
-  const row = await db.select().from(settingsTable).where(and(eq(settingsTable.workspaceId, await workspaceId()), eq(settingsTable.key, `state:${key}`))).get();
+  const row = await db.select().from(settingsTable).where(and(eq(settingsTable.workspaceId, await workspaceId()), eq(settingsTable.key, `state:${key}`))).then(firstRow);
   return (row?.value as T | undefined) ?? null;
 }
 export async function setState(key: string, value: unknown): Promise<void> {
   const db = await getDb();
-  await db.insert(settingsTable).values({ workspaceId: await workspaceId(), key: `state:${key}`, value, updatedAt: nowIso() }).onConflictDoUpdate({ target: [settingsTable.workspaceId, settingsTable.key], set: { value, updatedAt: nowIso() } }).run();
+  await db.insert(settingsTable).values({ workspaceId: await workspaceId(), key: `state:${key}`, value, updatedAt: nowIso() }).onConflictDoUpdate({ target: [settingsTable.workspaceId, settingsTable.key], set: { value, updatedAt: nowIso() } });
 }

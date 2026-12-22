@@ -3,6 +3,7 @@
  * the operator's own plan is never touched, a ticked-off action does not come
  * back, a pushed-back date stays, and a plan that no longer applies is removed.
  */
+import { firstRow } from "@/db/client";
 import { beforeEach, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import { useTempDb, resetEnv } from "../helpers";
@@ -17,16 +18,16 @@ describe("follow-up planning", () => {
   let db: Awaited<ReturnType<typeof useTempDb>>;
   const add = async (name: string, over: Partial<typeof businesses.$inferInsert> = {}, stage: Parameters<typeof ensureProspect>[1] = "discovered") => {
     const id = newId();
-    await db.insert(businesses).values({ id, name, nameNormalized: name.toLowerCase(), industry: "generic", firstProvider: "csv", country: "GB", status: "profiled", verdict: "qualified", email: `hi@${name.toLowerCase().replace(/\W+/g, "")}.example`, ...over }).run();
+    await db.insert(businesses).values({ id, name, nameNormalized: name.toLowerCase(), industry: "generic", firstProvider: "csv", country: "GB", status: "profiled", verdict: "qualified", email: `hi@${name.toLowerCase().replace(/\W+/g, "")}.example`, ...over });
     await ensureProspect(id, stage);
     return id;
   };
   const draft = async (businessId: string, status: string, step = 0, sentDaysAgo: number | null = null) => {
     const id = newId();
-    await db.insert(outreachDrafts).values({ id, businessId, step, style: "personal", subject: "s", body: "b", claims: [], warnings: [], status, sentAt: sentDaysAgo == null ? null : new Date(Date.now() - sentDaysAgo * 86_400_000).toISOString(), messageId: sentDaysAgo == null ? null : `<${id}@x.example>` }).run();
+    await db.insert(outreachDrafts).values({ id, businessId, step, style: "personal", subject: "s", body: "b", claims: [], warnings: [], status, sentAt: sentDaysAgo == null ? null : new Date(Date.now() - sentDaysAgo * 86_400_000).toISOString(), messageId: sentDaysAgo == null ? null : `<${id}@x.example>` });
     return id;
   };
-  const p = async (id: string) => (await db.select().from(prospects).where(eq(prospects.businessId, id)).get())!;
+  const p = async (id: string) => (await db.select().from(prospects).where(eq(prospects.businessId, id)).then(firstRow))!;
 
   beforeEach(async () => {
     resetEnv();
@@ -43,7 +44,7 @@ describe("follow-up planning", () => {
     const replied = await add("Replied", {}, "replied");
     await draft(replied, "sent", 0, 3);
     const replyId = newId();
-    await db.insert(inboundEmails).values({ id: replyId, businessId: replied, messageId: "<r@x.example>", bodyText: "Tell me more", receivedAt: new Date().toISOString(), kind: "reply" }).run();
+    await db.insert(inboundEmails).values({ id: replyId, businessId: replied, messageId: "<r@x.example>", bodyText: "Tell me more", receivedAt: new Date().toISOString(), kind: "reply" });
     const proposal = await add("Proposal", {}, "proposal_sent");
     await draft(proposal, "sent", 0, 12);
 
@@ -83,7 +84,7 @@ describe("follow-up planning", () => {
     expect(await planFollowUps()).toEqual({ planned: 0, cleared: 0 });
     expect(await p(done)).toMatchObject({ nextAction: null, nextActionDone: `review:${doneDraft}` });
     // Something new to do (the email was approved) is planned as usual.
-    await db.update(outreachDrafts).set({ status: "approved" }).where(eq(outreachDrafts.id, doneDraft)).run();
+    await db.update(outreachDrafts).set({ status: "approved" }).where(eq(outreachDrafts.id, doneDraft));
     await planFollowUps();
     expect(await p(done)).toMatchObject({ nextAction: "Send the approved email", nextActionKey: `send:${doneDraft}` });
 
@@ -99,7 +100,7 @@ describe("follow-up planning", () => {
     await planFollowUps();
     expect((await p(a)).nextActionKey).toBe(`review:${d}`);
     // The email goes out: reviewing it is no longer the thing to do; waiting for the reply is.
-    await db.update(outreachDrafts).set({ status: "sent", sentAt: new Date().toISOString(), messageId: "<a@x.example>" }).where(eq(outreachDrafts.id, d)).run();
+    await db.update(outreachDrafts).set({ status: "sent", sentAt: new Date().toISOString(), messageId: "<a@x.example>" }).where(eq(outreachDrafts.id, d));
     await setStage(a, "contacted");
     await planFollowUps();
     expect((await p(a)).nextActionKey).toBe("wait:0");
