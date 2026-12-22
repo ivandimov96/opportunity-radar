@@ -26,6 +26,9 @@ export const DEFAULT_FILTERS: SearchFilters = {
   minRating: 0,
 };
 
+/** How much the operator may say about what a search's research should look for. */
+export const LOOK_FOR_MAX = 300;
+
 export const SearchInput = z
   .object({
     name: z.string().trim().max(120).optional(),
@@ -53,6 +56,9 @@ export const SearchInput = z
     minReviews: z.coerce.number().int("Whole number").min(0, "0 or more").max(100000).default(0),
     minRating: z.coerce.number().min(0, "Between 0 and 5").max(5, "Between 0 and 5").default(0),
     providers: z.array(z.enum(["google_maps", "foursquare", "web_search", "linkedin"])).min(1, "Pick at least one source"),
+    /** Which of the operator's offers the search is for, and what the research should look for in what it finds. */
+    offerId: z.string().trim().max(40).regex(/^[a-zA-Z0-9_-]*$/, "Choose an offer from the list").optional(),
+    lookFor: z.string().trim().max(LOOK_FOR_MAX, `At most ${LOOK_FOR_MAX} characters`).optional(),
   })
   .superRefine((v, ctx) => {
     const playbook = getPlaybook(v.industry);
@@ -103,6 +109,8 @@ export function rawSearchValues(fd: FormData) {
     minReviews: str(fd, "minReviews") || "0",
     minRating: str(fd, "minRating") || "0",
     providers: fd.getAll("providers").map(String),
+    offerId: str(fd, "offerId"),
+    lookFor: str(fd, "lookFor"),
   };
 }
 export type RawSearchValues = ReturnType<typeof rawSearchValues>;
@@ -115,6 +123,8 @@ export function parseSearchForm(fd: FormData): { ok: true; values: SearchInputVa
     keywords: raw.keywords || undefined,
     categoryQuery: raw.categoryQuery || undefined,
     customCategory: raw.customCategory || undefined,
+    offerId: raw.offerId || undefined,
+    lookFor: raw.lookFor.replace(/\s+/g, " ") || undefined,
     region: raw.region ? raw.region.toUpperCase() : undefined,
     city: raw.city || undefined,
     centerLat: raw.centerLat === "" ? null : raw.centerLat,
@@ -134,7 +144,7 @@ export function parseSearchForm(fd: FormData): { ok: true; values: SearchInputVa
   const where = v.areaMode === "radius" && v.city ? `${distanceText(v.radiusKm, v.country)} around ${v.city}` : [v.city, v.region].filter(Boolean).join(", ") || v.country;
   const segs = v.segments.length && v.segments.length < playbook.segments.length ? ` (${v.segments.map((k) => playbook.segments.find((s) => s.key === k)?.label ?? k).join(", ")})` : "";
   const name = v.name || `${playbook.key === "generic" && v.customCategory ? v.customCategory : playbook.label}${segs} · ${where}`;
-  const filters: SearchFilters = { segments: v.segments, areaMode: v.areaMode, radiusKm: v.radiusKm, requirePhone: v.requirePhone, excludeChains: v.excludeChains, skipKnown: v.skipKnown, minLeadScore: v.minLeadScore, autoInvestigateLimit: v.autoInvestigateLimit, centerLat: v.centerLat, centerLon: v.centerLon, customCategory: v.customCategory ?? null, autoSave: v.autoSave, minReviews: v.minReviews, minRating: v.minRating };
+  const filters: SearchFilters = { segments: v.segments, areaMode: v.areaMode, radiusKm: v.radiusKm, requirePhone: v.requirePhone, excludeChains: v.excludeChains, skipKnown: v.skipKnown, minLeadScore: v.minLeadScore, autoInvestigateLimit: v.autoInvestigateLimit, centerLat: v.centerLat, centerLon: v.centerLon, customCategory: v.customCategory ?? null, autoSave: v.autoSave, minReviews: v.minReviews, minRating: v.minRating, ...(v.offerId && v.offerId !== "main" ? { offerId: v.offerId } : {}), ...(v.lookFor ? { lookFor: v.lookFor } : {}) };
   return { ok: true, values: v, filters, name };
 }
 
@@ -157,6 +167,7 @@ export function describeFilters(search: { filters?: SearchFilters | null; requir
   if (f.customCategory) out.push(`category "${f.customCategory}"`);
   if (f.minReviews) out.push(`at least ${f.minReviews} reviews`);
   if (f.minRating) out.push(`rated ${f.minRating} or more`);
+  if (f.lookFor) out.push(`research looks for: ${f.lookFor}`);
   if (f.autoSave === false) out.push("results reviewed before saving");
   out.push(search.autoInvestigate ? `auto-investigate${f.autoInvestigateLimit ? ` top ${f.autoInvestigateLimit}` : ""} (lead ≥ ${f.minLeadScore})` : "manual investigation");
   return out;

@@ -1,11 +1,11 @@
 import { and, asc, eq, sql } from "drizzle-orm";
-import { getDb } from "@/db/client";
+import { getDb, firstRow } from "@/db/client";
 import { FIRST_WORKSPACE_ID, mailboxes, settings } from "@/db/schema";
 import { EPHEMERAL_MAIL_OFF, MAIL_PRESETS, getConfig } from "@/lib/config";
 import { newId, nowIso } from "@/lib/ids";
 import { resolvePublicAddress } from "@/lib/research/url-guard";
-import { open, seal } from "@/lib/secret-box";
-import { workspaceId } from "@/lib/workspace";
+import { isCurrent, open, seal } from "@/lib/secret-box";
+import { allWorkspaceIds, runInWorkspace, workspaceId } from "@/lib/workspace";
 import { fakeProvider } from "./fake";
 import { MICROSOFT_SERVERS, forgetMicrosoftToken, microsoftAccessToken, microsoftConfigured, rememberMicrosoftToken } from "./microsoft";
 import { smtpImapProvider, type SmtpImapConfig } from "./smtp-imap";
@@ -42,6 +42,8 @@ export interface Mailbox {
   source: "settings" | null;
   /** "Gmail / Google Workspace", or the two servers of a custom mailbox. */
   label: string | null;
+  /** The kind of mailbox ("gmail", "microsoft", "custom", "fake", ...): what the sending policy looks at. */
+  provider?: string | null;
 }
 /** One line of the list in Settings. */
 export interface MailboxEntry extends Mailbox {
@@ -61,24 +63,44 @@ async function resolveAll(ws?: string): Promise<Resolved[]> {
   const id = ws ?? (await workspaceId());
   const cfg = getConfig();
   const db = await getDb();
-  let rows = await db.select().from(mailboxes).where(eq(mailboxes.workspaceId, id)).orderBy(asc(mailboxes.createdAt)).all();
-  if (id === MAILBOX_WORKSPACE_ID && (await adoptServerMailbox(rows))) rows = await db.select().from(mailboxes).where(eq(mailboxes.workspaceId, id)).orderBy(asc(mailboxes.createdAt)).all();
+  let rows = await db.select().from(mailboxes).where(eq(mailboxes.workspaceId, id)).orderBy(asc(mailboxes.createdAt));
+  if (id === MAILBOX_WORKSPACE_ID && (await adoptServerMailbox(rows))) rows = await db.select().from(mailboxes).where(eq(mailboxes.workspaceId, id)).orderBy(asc(mailboxes.createdAt));
   // The in-memory mailbox exists only where the server itself runs on it (tests, dry runs); elsewhere such a row is not a mailbox at all.
   if (cfg.mail.provider !== "fake") rows = rows.filter((r) => r.provider !== "fake");
+  const reseal: { id: string; workspaceId: string; sealed: string }[] = [];
   const out: Resolved[] = rows.map((row) => {
     const base = { id: row.id, provider: row.provider, address: row.address, source: "settings" as const, isDefault: row.isDefault, config: null, fake: false, label: MAIL_PRESETS[row.provider]?.label ?? `${row.smtpHost} / ${row.imapHost}` };
     if (cfg.ephemeral) return { ...base, enabled: false, reason: SERVERLESS_OFF };
     if (row.provider === "fake") return { ...base, enabled: true, reason: null, label: FAKE_LABEL, fake: true };
-    const password = open(row.passwordEnc);
+    const password = open(row.passwordEnc, boundTo(row.workspaceId, row.address));
     if (password === null) return { ...base, enabled: false, reason: MAILBOX_UNREADABLE };
+    // Sealed under an earlier key or in the earlier form: sealed again under the current one, now that it was read.
+    if (!isCurrent(row.passwordEnc)) reseal.push({ id: row.id, workspaceId: row.workspaceId, sealed: seal(password, boundTo(row.workspaceId, row.address)) });
     if (row.provider === MICROSOFT) {
       // Signed in with Microsoft: what is stored is the long-lived token, exchanged for a short one at every connection.
       if (!microsoftConfigured()) return { ...base, label: MICROSOFT_LABEL, enabled: false, reason: "Signing in with Microsoft is not switched on here at the moment." };
-      const accessToken = () => microsoftAccessToken(row.id, password, (next) => db.update(mailboxes).set({ passwordEnc: seal(next), updatedAt: nowIso() }).where(eq(mailboxes.id, row.id)).run().then(() => undefined));
+      const accessToken = () =>
+        microsoftAccessToken(
+          row.id,
+          password,
+          (next) =>
+            // Saved as the mailbox's own workspace, whoever is holding the connection when the token is renewed.
+            runInWorkspace(row.workspaceId, async () => {
+              await db.update(mailboxes).set({ passwordEnc: seal(next, boundTo(row.workspaceId, row.address)), updatedAt: nowIso() }).where(eq(mailboxes.id, row.id));
+            }),
+          // One renewal at a time for this mailbox, across the web application and the worker, with the token as
+          // it is stored now (another process may have replaced the one read above).
+          (renew) => runInWorkspace(row.workspaceId, () => underTokenLease(row.id, (stored) => renew((stored ? open(stored, boundTo(row.workspaceId, row.address)) : null) ?? password))),
+        );
       return { ...base, label: MICROSOFT_LABEL, enabled: true, reason: null, config: { provider: MICROSOFT, address: row.address, user: row.user, password: "", smtp: { ...MICROSOFT_SERVERS.smtp, secure: false }, imap: MICROSOFT_SERVERS.imap, accessToken } };
     }
-    return { ...base, enabled: true, reason: null, config: { provider: row.provider, address: row.address, user: row.user, password, smtp: { host: row.smtpHost, port: row.smtpPort, secure: row.smtpPort === 465 }, imap: { host: row.imapHost, port: row.imapPort } } };
+    return { ...base, enabled: true, reason: null, config: { provider: row.provider, address: row.address, user: row.user, password, checkServers: !MAIL_PRESETS[row.provider], smtp: { host: row.smtpHost, port: row.smtpPort, secure: row.smtpPort === 465 }, imap: { host: row.imapHost, port: row.imapPort } } };
   });
+  for (const r of reseal) {
+    await runInWorkspace(r.workspaceId, async () => {
+      await db.update(mailboxes).set({ passwordEnc: r.sealed }).where(eq(mailboxes.id, r.id));
+    }).catch((err) => console.warn("[mail] a stored mailbox secret could not be sealed again under the current key:", err instanceof Error ? err.message : err));
+  }
   // Exactly one default: the one chosen, otherwise the first that works.
   const chosen = out.find((r) => r.isDefault && r.enabled) ?? out.find((r) => r.enabled) ?? out.find((r) => r.isDefault) ?? out[0];
   for (const r of out) r.isDefault = r === chosen;
@@ -92,20 +114,56 @@ async function resolveAll(ws?: string): Promise<Resolved[]> {
  * It is taken over once per address, so removing it in Settings is final (it does not come back by itself),
  * while a different address configured later is taken over again. Returns whether a row was added.
  */
+/** How long one renewal may take before another process may try (Microsoft answers in a second or two). */
+const TOKEN_LEASE_SECONDS = 30;
+
+/**
+ * Runs `fn` while holding the mailbox's renewal lease, and hands it the secret as it is stored at that
+ * moment. The lease is one short statement on the mailbox's row (take it only if it is free or has run
+ * out), so no transaction and no connection is held while Microsoft is asked. Someone who finds it taken
+ * waits a moment and tries again; a process that died with the lease loses it when it runs out.
+ */
+async function underTokenLease<T>(mailboxId: string, fn: (storedSecret: string | null) => Promise<T>): Promise<T> {
+  const db = await getDb();
+  const deadline = Date.now() + (TOKEN_LEASE_SECONDS + 5) * 1000;
+  for (;;) {
+    const taken = await db
+      .update(mailboxes)
+      .set({ tokenLeaseUntil: sql`now() + make_interval(secs => ${TOKEN_LEASE_SECONDS})` })
+      .where(and(eq(mailboxes.id, mailboxId), sql`(${mailboxes.tokenLeaseUntil} is null or ${mailboxes.tokenLeaseUntil} < now())`))
+      .returning({ passwordEnc: mailboxes.passwordEnc })
+      .then(firstRow);
+    if (taken) {
+      try {
+        return await fn(taken.passwordEnc);
+      } finally {
+        await db.update(mailboxes).set({ tokenLeaseUntil: null }).where(eq(mailboxes.id, mailboxId)).catch(() => {});
+      }
+    }
+    // The mailbox is gone, or the wait is over: go on with what is stored (a renewal with a token that was
+    // replaced meanwhile is refused by Microsoft and shows as "sign in again", never as a silent success).
+    const still = await db.select({ passwordEnc: mailboxes.passwordEnc }).from(mailboxes).where(eq(mailboxes.id, mailboxId)).then(firstRow);
+    if (!still || Date.now() > deadline) return fn(still?.passwordEnc ?? null);
+    await new Promise((r) => setTimeout(r, 250));
+  }
+}
+
+/** What a stored mailbox secret belongs to: it opens for this workspace and this address only (src/lib/secret-box.ts). */
+export const boundTo = (workspaceId: string, address: string) => `mailbox:${workspaceId}:${address.toLowerCase()}`;
+
 const SERVER_ADOPTED_KEY = "state:mail.serverMailboxAdopted";
 async function adoptServerMailbox(rows: (typeof mailboxes.$inferSelect)[]): Promise<boolean> {
   const m = getConfig().mail;
   if (!m.enabled || !m.address || !m.provider || rows.some((r) => r.address === m.address)) return false;
   const db = await getDb();
   const ws = MAILBOX_WORKSPACE_ID;
-  const seen = await db.select({ value: settings.value }).from(settings).where(and(eq(settings.workspaceId, ws), eq(settings.key, SERVER_ADOPTED_KEY))).get();
+  const seen = await db.select({ value: settings.value }).from(settings).where(and(eq(settings.workspaceId, ws), eq(settings.key, SERVER_ADOPTED_KEY))).then(firstRow);
   if (seen?.value === m.address) return false;
   await db
     .insert(mailboxes)
-    .values({ id: newId(), workspaceId: ws, provider: m.provider, address: m.address, user: m.user ?? m.address, passwordEnc: seal(m.password ?? ""), smtpHost: m.smtp?.host ?? "fake.local", smtpPort: m.smtp?.port ?? 465, imapHost: m.imap?.host ?? "fake.local", imapPort: m.imap?.port ?? 993, isDefault: !rows.some((r) => r.isDefault), updatedAt: nowIso() })
-    .onConflictDoNothing()
-    .run();
-  await db.insert(settings).values({ workspaceId: ws, key: SERVER_ADOPTED_KEY, value: m.address, updatedAt: nowIso() }).onConflictDoUpdate({ target: [settings.workspaceId, settings.key], set: { value: m.address, updatedAt: nowIso() } }).run();
+    .values({ id: newId(), workspaceId: ws, provider: m.provider, address: m.address, user: m.user ?? m.address, passwordEnc: seal(m.password ?? "", boundTo(ws, m.address)), smtpHost: m.smtp?.host ?? "fake.local", smtpPort: m.smtp?.port ?? 465, imapHost: m.imap?.host ?? "fake.local", imapPort: m.imap?.port ?? 993, isDefault: !rows.some((r) => r.isDefault), updatedAt: nowIso() })
+    .onConflictDoNothing();
+  await db.insert(settings).values({ workspaceId: ws, key: SERVER_ADOPTED_KEY, value: m.address, updatedAt: nowIso() }).onConflictDoUpdate({ target: [settings.workspaceId, settings.key], set: { value: m.address, updatedAt: nowIso() } });
   return true;
 }
 
@@ -132,7 +190,7 @@ export async function getMailProviders(ws?: string): Promise<MailProvider[]> {
   return (await resolveAll(ws)).filter((r) => r.enabled).map(provide);
 }
 
-const publicOf = ({ enabled, address, reason, source, label }: Resolved): Mailbox => ({ enabled, address, reason, source, label });
+const publicOf = ({ enabled, address, reason, source, label, provider }: Resolved): Mailbox => ({ enabled, address, reason, source, label, provider });
 
 /** The default mailbox as the acting workspace has it: what the pages show and what the pre-send summary checks. Never carries the password. */
 export async function mailboxFor(ws?: string): Promise<Mailbox> {
@@ -156,11 +214,11 @@ export async function assertMailboxForWorkspace(): Promise<void> {
 
 /** Every workspace that can send and read right now (the scheduler reads each one's inbox). */
 export async function workspacesWithMailbox(): Promise<string[]> {
-  const db = await getDb();
-  const ids = new Set((await db.select({ id: mailboxes.workspaceId }).from(mailboxes).all()).map((r) => r.id));
+  // Asked of each workspace as itself: no workspace's mailboxes can be read from another.
+  const ids = new Set(await allWorkspaceIds());
   ids.add(MAILBOX_WORKSPACE_ID);
   const out: string[] = [];
-  for (const id of ids) if ((await resolveAll(id)).some((r) => r.enabled)) out.push(id);
+  for (const id of ids) if ((await runInWorkspace(id, () => resolveAll(id))).some((r) => r.enabled)) out.push(id);
   return out;
 }
 
@@ -251,7 +309,7 @@ export async function connectMicrosoftMailbox(signedIn: { address: string; refre
   if (problems.length) return { ok: false, error: `Microsoft signed you in, but the mailbox did not open, so nothing was saved. ${problems.join(" · ")}${check.smtp ? " In a company account, sending from other apps (\"authenticated SMTP\") may be switched off by the administrator." : ""}` };
   await save({ provider: MICROSOFT, address, user: address, password: signedIn.refreshToken, smtpHost: MICROSOFT_SERVERS.smtp.host, smtpPort: MICROSOFT_SERVERS.smtp.port, imapHost: MICROSOFT_SERVERS.imap.host, imapPort: MICROSOFT_SERVERS.imap.port });
   const db = await getDb();
-  const row = await db.select({ id: mailboxes.id }).from(mailboxes).where(and(eq(mailboxes.workspaceId, await workspaceId()), eq(mailboxes.address, address))).get();
+  const row = await db.select({ id: mailboxes.id }).from(mailboxes).where(and(eq(mailboxes.workspaceId, await workspaceId()), eq(mailboxes.address, address))).then(firstRow);
   if (row) rememberMicrosoftToken(row.id, signedIn.accessToken, signedIn.expiresIn);
   return { ok: true, address };
 }
@@ -263,11 +321,11 @@ async function save(m: { provider: string; address: string; user: string; passwo
   const db = await getDb();
   const ws = await workspaceId();
   const { password, ...rest } = m;
-  const values = { ...rest, passwordEnc: seal(password), updatedAt: nowIso() };
+  const values = { ...rest, passwordEnc: seal(password, boundTo(ws, m.address)), updatedAt: nowIso() };
   const existing = await resolveAll(ws);
   // The first one a workspace connects is the one it sends from; later ones are added beside it.
   const isDefault = !existing.some((r) => r.enabled && r.address !== m.address);
-  await db.insert(mailboxes).values({ id: newId(), workspaceId: ws, isDefault, ...values }).onConflictDoUpdate({ target: [mailboxes.workspaceId, mailboxes.address], set: values }).run();
+  await db.insert(mailboxes).values({ id: newId(), workspaceId: ws, isDefault, ...values }).onConflictDoUpdate({ target: [mailboxes.workspaceId, mailboxes.address], set: values });
 }
 
 /**
@@ -276,7 +334,7 @@ async function save(m: { provider: string; address: string; user: string; passwo
  */
 export async function removeMailbox(id: string): Promise<string | null> {
   const db = await getDb();
-  const row = await db.delete(mailboxes).where(and(eq(mailboxes.id, id), eq(mailboxes.workspaceId, await workspaceId()))).returning({ address: mailboxes.address }).get();
+  const row = await db.delete(mailboxes).where(and(eq(mailboxes.id, id), eq(mailboxes.workspaceId, await workspaceId()))).returning({ address: mailboxes.address }).then(firstRow);
   forgetMicrosoftToken(id);
   return row?.address ?? null;
 }
@@ -287,7 +345,7 @@ export async function setDefaultMailbox(id: string): Promise<string | null> {
   const target = (await resolveAll(ws)).find((r) => r.id === id);
   if (!target || !target.enabled) return null;
   const db = await getDb();
-  await db.update(mailboxes).set({ isDefault: sql`${mailboxes.id} = ${id}`, updatedAt: nowIso() }).where(eq(mailboxes.workspaceId, ws)).run();
+  await db.update(mailboxes).set({ isDefault: sql`${mailboxes.id} = ${id}`, updatedAt: nowIso() }).where(eq(mailboxes.workspaceId, ws));
   return target.address;
 }
 

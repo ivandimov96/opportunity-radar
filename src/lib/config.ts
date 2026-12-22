@@ -27,8 +27,6 @@ const EnvSchema = z.object({
   /** AI spend allowed per calendar month (Settings can override it). */
   AI_SPEND_LIMIT_USD: z.coerce.number().positive().default(30),
   /** Serper (google.serper.dev): Google Maps listings. Free sign-up credits (2,500) do not renew; a maps page costs 3 credits. */
-  /** A SQLite file bundled with the deployment. On a serverless host without Turso it is copied to the temporary database on every cold start, so the deployment shows a fixed data set (read-mostly showcase). */
-  DATABASE_SNAPSHOT: z.string().default("./data/snapshot/radar.db"),
   SERPER_API_KEY: z.string().optional(),
   SERPER_CREDIT_BUDGET: z.coerce.number().int().min(1).default(2500),
   SERPER_MAX_PAGES: z.coerce.number().int().min(1).max(6).default(3),
@@ -51,6 +49,8 @@ const EnvSchema = z.object({
   FIRECRAWL_MONTHLY_CREDIT_BUDGET: z.coerce.number().int().min(1).default(1000),
   /** Research older than this is shown as stale and re-investigated when the operator asks. */
   RESEARCH_STALE_DAYS: z.coerce.number().int().min(1).max(365).default(60),
+  /** How long a research run that has been replaced by a newer one is kept, with the pages it read (src/lib/research/retention.ts). */
+  RESEARCH_RETENTION_DAYS: z.coerce.number().int().min(7).max(3650).default(180),
   /** Off-site lookups (RDAP, DNS, Internet Archive) during investigation. */
   RESEARCH_FOOTPRINT: z
     .string()
@@ -71,14 +71,6 @@ const EnvSchema = z.object({
   /** Pages per business including the homepage; each is one Firecrawl credit. */
   RESEARCH_MAX_PAGES: z.coerce.number().int().min(1).max(12).default(6),
   RESEARCH_CONCURRENCY: z.coerce.number().int().min(1).max(8).default(4),
-  DATABASE_PATH: z.string().default("./data/radar.db"),
-  /** Hosted libSQL/Turso database (persistent in the cloud). When set, DATABASE_PATH is ignored. */
-  TURSO_DATABASE_URL: z.string().optional(),
-  TURSO_AUTH_TOKEN: z.string().optional(),
-  EMBEDDED_WORKER: z
-    .string()
-    .default("true")
-    .transform((v) => v !== "false" && v !== "0"),
   /**
    * The mailbox outreach is sent from and replies are read from. gmail | yahoo | icloud | zoho | fastmail | outlook
    * fill in the servers; custom needs MAIL_SMTP_HOST and MAIL_IMAP_HOST; fake keeps everything in memory (tests).
@@ -156,6 +148,8 @@ export type AppConfig = z.infer<typeof EnvSchema> & {
   serverless: boolean;
   /** Serverless without a hosted database: nothing is kept between requests, so nothing is sent and no mailbox is connected. */
   ephemeral: boolean;
+  /** The database is not on this computer (only the fact: the address itself is never shown). */
+  databaseHosted: boolean;
   /** Development, production or test (src/lib/app-env.ts). */
   appEnv: AppEnv;
   /** What is not yet as it should be for this environment; shown on the System page. */
@@ -179,21 +173,18 @@ export function getConfig(): AppConfig {
   const hasOpenAi = Boolean(env.OPENAI_API_KEY?.trim());
   const provider = env.AI_PROVIDER === "anthropic" ? (hasAnthropic ? "anthropic" : null) : env.AI_PROVIDER === "openai" ? (hasOpenAi ? "openai" : null) : hasAnthropic ? "anthropic" : hasOpenAi ? "openai" : null;
   const serverless = Boolean(process.env.VERCEL);
-  if (!env.TURSO_DATABASE_URL?.trim()) env.TURSO_DATABASE_URL = undefined;
-  // On Vercel the project directory is read-only; /tmp is the only writable location.
-  // Only /tmp is writable there, whatever DATABASE_PATH says (measured: the default "./data/radar.db" resolved
-  // under the read-only function directory and every page failed with ENOENT on mkdir).
-  if (serverless && !env.DATABASE_PATH.startsWith("/tmp/") && env.DATABASE_PATH !== ":memory:") env.DATABASE_PATH = "/tmp/radar.db";
+  const database = process.env.DATABASE_URL?.trim() ?? "";
   cached = {
     ...env,
     serverless,
-    ephemeral: serverless && !env.TURSO_DATABASE_URL,
+    ephemeral: serverless && !database,
+    databaseHosted: Boolean(database) && !/@(127\.0\.0\.1|localhost|\[::1\])[:/]/.test(database),
     appEnv: check.env,
     envWarnings: check.warnings,
     ai: { enabled: provider !== null, provider },
     googleMaps: { enabled: Boolean(env.SERPER_API_KEY?.trim()) },
     firecrawl: { enabled: Boolean(env.FIRECRAWL_API_KEY) },
-    mail: resolveMail(env, serverless && !env.TURSO_DATABASE_URL),
+    mail: resolveMail(env, serverless && !process.env.DATABASE_URL?.trim()),
     webSearch: { provider: env.WEB_SEARCH_PROVIDER === "brave" || (env.WEB_SEARCH_PROVIDER === "auto" && env.BRAVE_SEARCH_API_KEY?.trim()) ? "brave" : env.WEB_SEARCH_PROVIDER === "duckduckgo" ? "duckduckgo" : null },
   };
   return cached;
@@ -254,12 +245,12 @@ export function integrationStatus() {
     },
     storage: {
       label: "Storage",
-      status: c.TURSO_DATABASE_URL ? ("live" as const) : c.serverless ? ("missing_credentials" as const) : ("live" as const),
-      detail: c.TURSO_DATABASE_URL
-        ? "Hosted libSQL (Turso) database: persistent and shared across all server instances."
-        : c.serverless
-          ? "Ephemeral serverless deployment: each server instance has its own temporary SQLite file, so changes are not reliably kept between requests. Set TURSO_DATABASE_URL and TURSO_AUTH_TOKEN for persistence."
-          : `Local SQLite file at ${c.DATABASE_PATH} (persistent).`,
+      status: c.ephemeral ? ("missing_credentials" as const) : ("live" as const),
+      detail: c.ephemeral
+        ? "This deployment has no database: nothing can be kept. Set DATABASE_URL to a PostgreSQL database of its own."
+        : c.databaseHosted
+          ? "Hosted PostgreSQL database, shared by the web application and the worker."
+          : "PostgreSQL on this computer (scripts/pg-local.sh).",
     },
     outreachSending: {
       label: "Outreach sending",

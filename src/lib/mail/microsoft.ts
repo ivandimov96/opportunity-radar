@@ -12,7 +12,7 @@
  * delegated permissions IMAP.AccessAsUser.All and SMTP.Send (Office 365
  * Exchange Online) plus offline_access.
  */
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 
 export const MICROSOFT_STATE_COOKIE = "radar_ms_mailbox_state";
 export const MICROSOFT_CALLBACK_PATH = "/auth/microsoft/mailbox/callback";
@@ -37,10 +37,17 @@ export function siteOrigin(req: { headers: Headers; nextUrl: { protocol: string;
 
 export const microsoftConfigured = () => Boolean(process.env.MICROSOFT_CLIENT_ID && process.env.MICROSOFT_CLIENT_SECRET);
 export const randomState = () => randomBytes(24).toString("base64url");
+/**
+ * Proof that whoever redeems the code is the browser that asked for it (PKCE, RFC 7636, method S256): the
+ * verifier stays in this browser's cookie, only its hash goes to Microsoft, and the code is worth nothing
+ * without the verifier.
+ */
+export const randomVerifier = () => randomBytes(48).toString("base64url");
+export const challengeOf = (verifier: string) => createHash("sha256").update(verifier).digest("base64url");
 
 /** Where the browser is sent: Microsoft's sign-in page, asking for mail access for this app. */
-export function microsoftAuthUrl(origin: string, state: string): string {
-  const p = new URLSearchParams({ client_id: process.env.MICROSOFT_CLIENT_ID ?? "", response_type: "code", response_mode: "query", redirect_uri: `${origin}${MICROSOFT_CALLBACK_PATH}`, scope: SCOPE, state, prompt: "select_account" });
+export function microsoftAuthUrl(origin: string, state: string, verifier: string): string {
+  const p = new URLSearchParams({ client_id: process.env.MICROSOFT_CLIENT_ID ?? "", response_type: "code", response_mode: "query", redirect_uri: `${origin}${MICROSOFT_CALLBACK_PATH}`, scope: SCOPE, state, code_challenge: challengeOf(verifier), code_challenge_method: "S256", prompt: "select_account" });
   return `${AUTHORITY}/authorize?${p}`;
 }
 
@@ -91,8 +98,8 @@ function claims(idToken: string | undefined): { email?: string; preferred_userna
 }
 
 /** Exchanges the code Microsoft sent back for the mailbox's address and its tokens. */
-export async function microsoftExchange(origin: string, code: string): Promise<{ address: string; refreshToken: string; accessToken: string; expiresIn: number }> {
-  const t = await token({ grant_type: "authorization_code", code, redirect_uri: `${origin}${MICROSOFT_CALLBACK_PATH}` });
+export async function microsoftExchange(origin: string, code: string, verifier: string): Promise<{ address: string; refreshToken: string; accessToken: string; expiresIn: number }> {
+  const t = await token({ grant_type: "authorization_code", code, redirect_uri: `${origin}${MICROSOFT_CALLBACK_PATH}`, code_verifier: verifier });
   const c = claims(t.id_token);
   const address = (c.email ?? c.preferred_username ?? "").trim().toLowerCase();
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(address)) throw new MicrosoftAuthError("Microsoft did not say which email address was signed in.");
@@ -112,15 +119,34 @@ export function forgetMicrosoftToken(key: string) {
   cache.delete(key);
 }
 
+/** Renewals under way in this process, by mailbox: a second caller waits for the first instead of asking Microsoft again. */
+const renewing = new Map<string, Promise<string>>();
+
 /**
  * A valid access token for one mailbox. Microsoft may hand back a new refresh token with it;
  * `onRotate` stores that one, since the old one stops working.
+ *
+ * Renewals are one at a time. In this process a second caller waits for the first. Across processes (the web
+ * application and the worker both hold connections) the caller passes `serialize`: it takes a lock for this
+ * mailbox, reads the refresh token as it is stored at that moment, and runs the renewal with it, so nobody
+ * renews with a token another process has just replaced, and the newest token is the one that stays stored.
  */
-export async function microsoftAccessToken(key: string, refreshToken: string, onRotate: (next: string) => Promise<void>): Promise<string> {
+export async function microsoftAccessToken(
+  key: string,
+  refreshToken: string,
+  onRotate: (next: string) => Promise<void>,
+  serialize: <T>(renew: (current: string) => Promise<T>) => Promise<T> = (renew) => renew(refreshToken),
+): Promise<string> {
   const hit = cache.get(key);
   if (hit && hit.until > Date.now()) return hit.token;
-  const t = await token({ grant_type: "refresh_token", refresh_token: refreshToken });
-  rememberMicrosoftToken(key, t.access_token, t.expires_in ?? 3600);
-  if (t.refresh_token && t.refresh_token !== refreshToken) await onRotate(t.refresh_token);
-  return t.access_token;
+  const running = renewing.get(key);
+  if (running) return running;
+  const renewal = serialize(async (current) => {
+    const t = await token({ grant_type: "refresh_token", refresh_token: current });
+    rememberMicrosoftToken(key, t.access_token, t.expires_in ?? 3600);
+    if (t.refresh_token && t.refresh_token !== current) await onRotate(t.refresh_token);
+    return t.access_token;
+  }).finally(() => renewing.delete(key));
+  renewing.set(key, renewal);
+  return renewal;
 }

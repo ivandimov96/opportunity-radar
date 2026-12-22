@@ -15,6 +15,10 @@ import { businesses, opportunities, outreachDrafts } from "@/db/schema";
 import { monthSpendUsd } from "@/lib/ai/usage";
 import { enqueueInvestigation } from "@/lib/jobs/handlers";
 import { drainQueue } from "@/lib/jobs/worker";
+import { actAsWorkspace } from "@/lib/script-workspace";
+
+// A script names the workspace it works on: the product's own unless RADAR_WORKSPACE says another.
+actAsWorkspace();
 
 const args = process.argv.slice(2);
 const flag = (name: string) => args.includes(`--${name}`);
@@ -24,8 +28,8 @@ const names = args.filter((a, i) => !a.startsWith("--") && !(limitArg >= 0 && i 
 
 const db = await getDb();
 const before = await monthSpendUsd();
-let rows = await db.select().from(businesses).where(eq(businesses.status, "profiled")).orderBy(desc(businesses.priority)).all();
-if (names.length) rows = await db.select().from(businesses).where(or(...names.map((n) => like(businesses.name, `%${n}%`)))).all();
+let rows = await db.select().from(businesses).where(eq(businesses.status, "profiled")).orderBy(desc(businesses.priority));
+if (names.length) rows = await db.select().from(businesses).where(or(...names.map((n) => like(businesses.name, `%${n}%`))));
 else if (!flag("all")) rows = rows.slice(0, limit ?? 3);
 if (limit && flag("all")) rows = rows.slice(0, limit);
 
@@ -39,10 +43,10 @@ if (flag("emails") || flag("emails-only")) {
   console.log(`Ran ${n} email-writing job(s).`);
 }
 
-const after = await db.select().from(businesses).where(inArray(businesses.id, rows.map((r) => r.id))).orderBy(desc(businesses.priority)).all();
+const after = await db.select().from(businesses).where(inArray(businesses.id, rows.map((r) => r.id))).orderBy(desc(businesses.priority));
 for (const b of after) {
-  const opps = await db.select().from(opportunities).where(eq(opportunities.businessId, b.id)).orderBy(opportunities.rank).all();
-  const live = (await db.select().from(outreachDrafts).where(eq(outreachDrafts.businessId, b.id)).all()).filter((d) => d.status !== "archived");
+  const opps = await db.select().from(opportunities).where(eq(opportunities.businessId, b.id)).orderBy(opportunities.rank);
+  const live = (await db.select().from(outreachDrafts).where(eq(outreachDrafts.businessId, b.id))).filter((d) => d.status !== "archived");
   console.log(`\n■ ${b.name} — ${b.verdict}${b.priority != null ? ` (priority ${b.priority}, attractive ${b.bestAttractiveness}, confidence ${b.bestConfidence})` : ""} · ${b.email ?? "no email"} [${b.emailStatus ?? "-"}]`);
   console.log(`  ${(b.verdictReasons ?? []).join(" ")}`);
   for (const o of opps) console.log(`  ${o.role === "primary" ? "★" : "·"} [${o.source}] ${o.title} — ${(o.components ?? []).map((c) => c.name).join(" + ") || "single idea"} (evidence: ${o.supportingFactKeys.join(", ")})`);

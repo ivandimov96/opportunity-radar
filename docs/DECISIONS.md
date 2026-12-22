@@ -1198,9 +1198,11 @@ the computer from opening the customers' database once its address was at hand.
   overrules it. The browser tests say `APP_ENV=test`, since they run a built app.
 - Each has its own settings file: `.env.development.local` and, when production runs from a
   file, `.env.production.local`; on the host the values live in the host's settings. There
-  is no plain `.env` any more (the framework reads it in both). Two templates are kept in the
-  repository: `.env.example` (development, every setting explained) and
-  `.env.production.example` (what production must and must not have).
+  is no plain `.env` any more (the framework reads it in both). One template is kept in the
+  repository: `.env.example` (development, every setting explained). What production must and
+  must not have is a list in `docs/OPERATIONS.md`; a second template for production was
+  removed on 2026-12-08, because a file with empty places for production keys invites
+  typing real ones into a file that is published.
 - Mix-ups stop the app at the first read of the configuration: a hosted database outside
   production (`DEV_REMOTE_DATABASE=allow` is the way to say a second hosted database is for
   development), and the test mailbox in production. What production merely lacks (its own
@@ -1238,3 +1240,308 @@ reading, follow-up planning and automatic sending are then late by as much. A jo
 more than its function has left is cut off and tried again on a later turn. The Firecrawl
 request limiter is per process, so several functions together may exceed the plan's rate and
 be told to wait. None of this has run on the live deployment yet.
+
+## D75. The postal address is kept on file and is not put in emails (2026-12-08)
+
+The founder's decision. The signature built from the profile is the name, the title and company,
+and the website; the postal address is no longer its last line, and the setup no longer says that
+it will appear in emails. The address is still asked for in parts (D70) and still required before
+sending: it says who the sender is, and it gives the first place to sell in. A signature someone
+wrote themselves is sent as written, address or not. Sign-up asks for a first and a last name in
+two fields and keeps them as one name.
+
+Known cost: commercial email must carry the sender's postal address in some countries (CAN-SPAM
+in the United States; business letters in Germany, for companies). The product no longer adds it,
+so a sender to whom that applies must put it in their own signature. The terms still ask every
+customer to identify themselves with a real name and postal address.
+
+## D76. Several offers, a search for one of them, and a stricter first email (2026-12-22)
+
+The founder asked for three things at once: a way to say what is being sold as a product of its own,
+something to specify when looking for leads, and email prompts that are strict and built on what is
+known to work.
+
+**Offers.** The profile keeps its main offer. Beside it a workspace may keep up to eight more
+(`settings.offers`, `src/lib/offers.ts`; Settings, Your details, What do you sell): each has a name only
+the operator sees, what it is, what the customer gets, its kind, what a first email asks for, signs of
+a good fit and results that can be backed up. What an offer leaves empty comes from the profile; who is
+sold to is always the profile's. Every offer, the main one too, now says what kind of thing it is
+(a service, a product, software, advice): the form asks, where before only a head start set it.
+
+**A search is for one offer and may say what to look for.** The search form asks which offer the search
+is for (only when there is more than one) and, in the operator's own words, what the research should
+look for (`filters.offerId`, `filters.lookFor`, 300 characters). A business found by the search keeps
+both (`businesses.offer_id`, `research_focus`, migration 0025): its research judges it against that offer
+and checks the pages for the focus first, its emails are about that offer, and the reply reader answers
+inside it. A business that exists already keeps the offer it was first found for. An offer removed since
+falls back to the main one. The automatic search uses the main offer.
+
+**The first email (`outreach-15`, research `research-8`).** Sources read on 2026-12-22: Gong (28M emails,
+2025), Lavender, Hunter (31M, 2026), Belkins (5.5M, 2024), Instantly (2026), Reply.io, Josh Braun's
+"4T" (truth, think, third party, talk), Google's sender guidelines. Almost all of it is vendor data
+from larger senders; nothing rigorous exists for writing to local firms, so the numbers are a guide.
+What was taken:
+- Four parts in a fixed order: what was seen, who writes and what they offer (with the gain), one
+  optional line of proof when the sender gave one, and one question that asks for interest, never for
+  time. This was the shape already; the proof line and the fixed order are new.
+- The offer is put by its kind: a service as a task with its place and time, a product as the thing and
+  what it is for, software as what it does at the moment it matters, advice as a look or a conversation.
+- No persuasion: no urgency, no scarcity, no problem made worse than the evidence shows (pitching in a
+  first email cut replies by about half in Gong's data).
+- Written for whoever opens a shared inbox on a phone: 45 to 75 words, no sentence over 22 words, at
+  most two sentences beginning with "I" or "We", subject of 2 to 4 words and 40 characters.
+- A longer list of phrases that mark a mass mailing or machine writing ("I came across your website",
+  "leverage", "seamless", "quick question", "just checking in" and the like).
+- One worked example in the prompt (a made-up cleaner and a made-up dental practice) with the email
+  that would have been refused beside it, and a short list the writer checks before answering.
+- A follow-up must bring one new thing; a bare bump is refused.
+The same limits are fixed checks in `validate.ts`, so they hold whatever the model writes: stock
+phrases, pressure, a sentence of more than 28 words and a copy of the example hold an email back;
+a sentence over 22 words, more than two sentences about the sender and a long subject are remarks.
+
+Not taken: lowercase subjects (opinion, the data disagrees), "problem, agitate, solve" (against the
+calm tone), a call as the default ask, an opt-out sentence (D55 stands; the source found no harm in
+one, and in the United States an opt-out and a postal address are required: see D75).
+
+None of this has run against the model: the prompts are checked by tests on what they are given and
+on the fixed checks, not on what the model writes under them.
+
+## D77. The setup asks first for what decides which leads are found (2026-12-22)
+
+The founder asked for a registration that collects the right data to find a seller's leads. Signing
+up itself stays as short as it is (first and last name, email, password): every field added there costs
+sign-ups, and nothing about leads has to be known before an account exists. What changed is the setup
+that follows it.
+
+- **Order.** Six steps instead of five: what you sell; who you sell to and where; how a good customer is
+  recognised; who is writing; the mailbox; done. Before, the postal address came first, ahead of
+  everything a search needs. The first four are needed and open in order.
+- **"How do you recognise a good customer?" is a step of its own and must be answered** (at least one
+  sign, `fitSigns`). It was an optional box under the audience, and it is what the research checks every
+  website for: without it a search returns a list, not leads. A head start by kind of seller still fills
+  it in for most people, who then only correct it. In Settings it stays under "Who do you sell to?" and
+  stays optional there, so no existing account is stopped.
+- **"Customers you already have"** (`exampleCustomers`, optional, 300 characters): two or three by name
+  or by kind. The research is told them as examples of a good fit; they never appear in an email.
+- **"What kind of thing is it?"** (a service, a product, software, advice) is asked with the offer (D76).
+- **Nothing is typed twice.** The name from sign-up is offered as the name the emails are signed with; the
+  first place sold in is offered as the country and town of the postal address.
+
+What the setup now knows before the first search: what is sold and of what kind, what the customer
+gets, what a first email asks for, the kinds of business and their sizes, the places, what must be on a
+website, what to leave out, the signs of a good fit, and examples of customers.
+
+Left as it was: the postal address is still asked for and still needed before sending (D75 took it out
+of the emails only).
+
+**Changed the same day, on the founder's word ("I don't like it, it's so confusing").** The third step is no
+longer a question answered in free text, and it is no longer required. It asks "What makes a business worth
+writing to?" and offers up to nine ready-made signs to tick, in plain sentences: those of the kind of seller
+chosen as a head start (now kept in `settings.profession`), then those of the kind of offer, then three that
+suit anyone (`src/lib/fit-signs.ts`). One line adds a sign of one's own. Nothing has to be ticked, and the step
+never holds the setup back. "Customers you already have" moved to Settings only. The signs are still stored
+as text, one per line (`fitSigns`), which is how the research is given them.
+
+The kinds of business are chosen with a picker of their own (`src/app/settings/kind-picker.tsx`): what is
+chosen stays on top, one box searches the whole list of several hundred kinds and takes one's own words, and
+all fourteen fields are in view with the number chosen in each.
+
+## D78. A cost is set aside before it is spent, and settled after (2026-12-22)
+
+Part of the migration (docs/migration/STATUS.md, Phase 4). Until now a paid step looked at what had been
+spent, went ahead if that was under the limit, and wrote its cost down afterwards. Two steps at once both
+saw room for one, and a step whose answer never arrived left no trace of money that may have been charged.
+
+- **The ledger** (`spend_ledger`, `src/lib/spend/ledger.ts`): one row per paid step, written before the step,
+  with the most it can cost. Amounts are whole numbers: millionths of a dollar for AI, credits for search.
+- **Reserving is one transaction behind a lock per budget.** The sum that is read is the sum the decision is
+  made on, across every process. A budget is counted over the product (one wallet pays for every workspace);
+  each row belongs to the workspace it was spent for.
+- **Settling counts once.** The real cost takes the place of what was set aside; a second settlement, or one
+  after a release, changes nothing.
+- **Three ways a step ends.** It answered: settled with its real cost, also when the answer was of no use
+  (a refusal, a cut-off, output that does not fit). The provider said no (a 4xx): released, nothing was
+  charged. Nobody knows (no answer, a broken connection, a server error after the request went out):
+  **unresolved**. The amount stays counted, the step is not tried again on its own, and the operator decides
+  on the System page ("Costs to decide": it was charged, or it was not).
+- **The worst case of an AI call** is every character of the request at the dearest input rate (three
+  characters to a token) plus the whole output allowance (`maxCostUsd`). So a call is refused when what is
+  left of the month would not cover its worst case, not only when the month is already over the limit: the
+  last few cents of a budget are no longer spent. The price list has a version, stored with every row.
+- **Wired:** every AI call (`callStructured`) and every paid page of search results (`fetchMapsPage`, three
+  credits set aside per page, the most one has been seen to cost).
+- **Not wired yet:** website reading (Firecrawl). Its credits are known only when a whole research run is
+  over, so it needs one reservation across a long job, released or settled by whoever ends that job. Its old
+  check (credits used this month against the budget) is still what guards it.
+- `ai_usage` and `provider_usage` stay as the record of what was used (tokens, credits by month); the ledger
+  is what decides whether a step may start.
+
+## D79. Sign-in by Better Auth; an account is tied to an identity, never to an address (2026-12-22)
+
+Part of the migration (docs/migration/STATUS.md, Phase 3). The sign-in the application had written for itself
+(its own password hashing, its own session cookie, Google and Microsoft by hand) is replaced by Better Auth
+1.7.31 on the application's own database. No account had to be carried over (the founder started fresh), so
+there is no conversion of old passwords.
+
+- **What Better Auth owns** (`src/lib/auth/better.ts`): credentials, sessions and their cookie, the links that
+  confirm an address or set a new password, the exchange with Google and Microsoft. Its tables
+  (`auth_sessions`, `auth_accounts`, `auth_verifications`, and its fields on `users`) belong to no workspace,
+  and it has a connection of its own without one: finding out who is signed in is the very lookup a
+  request's workspace is worked out from.
+- **What stays the application's** (`src/lib/auth/index.ts`, `accounts.ts`): which workspace a new account
+  gets, whether it owns one or waits on the list (a hook when the account is made, so it holds for a password
+  sign-up, Google and Microsoft alike), the wording of the two emails, the password rule (a letter and a
+  digit), and every question a page asks (`currentUser`, `requireOwner`, `landingAfterSignIn`). The pages and
+  actions call the same functions as before.
+- **An address is not an identity.** An account made through Google or Microsoft is tied to that provider's
+  own id for the person. A sign-in that reports the address of an account made another way is refused, not
+  merged (`accountLinking` is off). Before, "Continue with Google" opened any account with the same address
+  (finding F6); Microsoft was already tied to its id, in a marker kept where the password hash would be.
+- **The password** is a hash kept with the account's credentials and nowhere else. **A reset link's secret**
+  is kept as a hash only; three links an hour at most; using one ends the others, signs the account out
+  everywhere and counts as proof of the address. **The link that confirms an address** carries its own signed
+  proof and nothing of it is stored; it works for a day.
+- **The request guard asks the database** (`src/proxy.ts`): a cookie that was made up, or whose session has
+  ended, opens nothing. Before, the guard checked only the cookie's signature. The three API routes ask again
+  themselves.
+- **The addresses registered with Google and Microsoft stay** (`/auth/google/callback`,
+  `/auth/microsoft/callback`): the routes there hand the request to Better Auth. Its own HTTP endpoints
+  (`/api/auth/...`) are not mounted: everything goes through the application's forms, which keep their own
+  count of attempts.
+- **Not changed:** connecting a mailbox with Microsoft is a separate consent with its own state and its own
+  stored token (`/auth/microsoft/mailbox`); signing in gives no right to a mailbox.
+
+Known limits: the guard's database question costs a query on every request (Better Auth's signed cookie
+cache would spare it, at the price of a revoked session living on for minutes: not taken); a real round
+trip to Google and to Microsoft has not been made with this code (the tests stand in for the provider's
+answer at Better Auth's own step that turns it into an account).
+
+## D80. Two processes, each checked for its own settings, and the worker free of the web framework (2026-12-22)
+
+Phase 1 of the migration brief, closed after the later phases had been started out of order.
+- The web application and the worker are two processes that share code (`src/lib`, `src/db`) and nothing
+  else. The worker loads no React and no Next.js; a test follows its imports and proves it. What only the
+  web application can know (which workspace a request is for) is registered by a file only it imports.
+- Each process checks the settings it needs when it starts (`src/lib/runtime-env.ts`): by name, never by
+  value. Development and tests need none; production needs all of its own. The owner's database address
+  is refused in a running process.
+- `pnpm verify` is the one command that says whether the tree is sound: types, lint, tests, both builds,
+  the worker's start-up test and the browser tests.
+- No separate packages. The brief asks for them "or equivalent existing boundaries", and the boundaries
+  are kept by tests instead (`tests/unit/boundaries.test.ts`, `worker-imports.test.ts`): shared code uses
+  the web framework only in five named files, the worker reaches none of them, and nothing sent to the
+  browser contains the database, a provider's SDK, the settings or a secret. Moving 200 files into
+  packages would change every import and prove nothing more.
+- The worker is built into one file and run by plain Node (`pnpm build:worker`, `start:worker`); the
+  build itself fails if it reaches React or Next.js. It handles SIGTERM and SIGINT itself: Graphile, left
+  to it, ends by killing its own process with the signal, which a host reads as a crash and which skipped
+  the worker's own clean-up.
+- Interfaces with a local stand-in exist where something outside is reached: business search (the
+  provider contract of `src/lib/discovery/types.ts`), reading websites (`CrawlDeps`, `ScrapeFn`), the
+  model (`ModelProvider`), the mailbox (`MailProvider`), ids (`src/lib/ids.ts`). Time is frozen in tests
+  by the test runner's own clock, not by a clock object passed around: 100 call sites would change for
+  no gain. Storage and billing get their interfaces when they are built (Phase 8), not before there is
+  anything behind them.
+
+## D81. Four database roles, no default workspace, and work pinned to the offer it was started for (2026-12-22)
+
+Phase 2 of the migration brief.
+- **Four roles, each with one job.** The owner migrates and is no superuser. The application's role reads
+  and writes a workspace's data and nothing else. The worker's role runs the queue. Sign-in has a role of its
+  own (`radar_auth`, `AUTH_DATABASE_URL`): it alone opens credentials, sessions and links. Before this, any
+  query the application ran could read every account's password hash and session. The application still
+  sees the accounts of the workspace it acts for (read only) and its own workspace's row.
+- **No default workspace.** Code that ran with nobody signed in and no workspace named used to act as the
+  first workspace, the product's own. It is refused now. A script says which workspace it works on; the
+  worker's tasks always did. The system scope (`runAsSystem`) additionally reads the list of workspaces and
+  their people, for the scheduler's round and the operator's usage page, and may set a plan.
+- **Unique within a workspace.** Nothing one customer stores can collide with, block or reveal what another
+  stores. An account's email address stays unique in the whole product: it is an identity, not a workspace's data.
+- **The offer is pinned.** A search stores the offer as it stood (`offer_versions`), and everything done for
+  its businesses follows that version. Who is writing (name, company) is not part of a version and is always
+  current, like the signature. Researching a business again is new work and takes the current offer. Chosen
+  over "always use the current offer" because an email must match the research it rests on, and over "never
+  move" because a corrected offer must be able to reach an old business when the operator asks.
+- **Branches are not merged.** A shared website or phone number merges two listings only when nothing says
+  they are in different towns. Two branches in the same town on one website are still merged: telling those
+  apart needs the address work of Phase 5.
+- **Money is exact.** US dollars as a decimal with six places; the currency is in the column's name.
+- **The database checks shapes too.** A JSON list column holds a list, an object column an object.
+- **Hosted connections** must be encrypted with the certificate checked; the worker's must be direct.
+
+## D82. Limits counted in the database, keys with versions, and a sign-in that grants nothing more (2026-12-22)
+
+Phase 3 of the migration brief.
+- **Rate limits live in the database**, not in a process's memory: with a web application on several
+  instances and a worker beside it, a count kept in memory is no limit. One statement counts and decides.
+  What is counted is stored as a keyed hash. A fixed window, not a sliding one: simpler, and exact enough
+  for "eight tries in ten minutes".
+- **The key that protects stored mailbox secrets can be changed.** A stored value names its key; earlier
+  secrets are kept for reading only; reading re-seals under the current key. No key service: the secret is
+  a setting of the deployment, as before. Each value is bound to its workspace and address.
+- **Signing in with Google or Microsoft proves who someone is and nothing else.** Their tokens are not
+  kept. Access to a mailbox is a second consent with its own scopes, state and proof key (PKCE).
+- **Token renewal is one at a time**, under a database lock across processes, always with the token as
+  stored at that moment.
+- **What is typed into a sign-in form is not put into a page's address.**
+- **Every way into the server is checked from the source by a test**: a new action or route without the
+  check fails the build.
+
+## D83. Job contracts with versions, two lanes per workspace, a lease instead of a held lock (2026-12-22)
+
+Phase 4 of the migration brief.
+- A job's payload is a contract: a schema with a version, checked when queued and when run. Ids and short
+  instructions only. An unknown version is deferred, not failed: during a deploy two releases of the worker
+  share one queue.
+- Heavy work has two lanes per workspace, so one customer's backlog cannot take every slot. Chosen over a
+  global fair queue because Graphile's queue names give it for free and the rule is easy to say.
+- Website reading is set aside in the cost ledger per attempt; the monthly budget is the product's.
+- Nothing holds a database transaction while an outside service is asked. Where two processes must not do
+  the same thing at once (renewing a mailbox's token), a short lease on the row decides.
+- The six jobs are not cut finer here. Each later phase cuts its own stage when it rebuilds it; cutting
+  first and rebuilding after would have meant doing it twice.
+
+## D84. Evidence is a slice of an unchangeable page version (2026-12-22)
+
+Phase 5 of the migration brief.
+- A fact from the model is kept only with a quote that is on the cited page word for word; white space and
+  typographic variants of a mark are the only differences allowed. Case counts: fewer facts pass, and none
+  passes that the page does not say. The stored quote is the source's slice, with its place (UTF-16 code
+  units, end exclusive) and the digest of the page's text.
+- A page row is one version of a page and is never changed; researching again writes new versions. Evidence
+  goes when its page goes, and the fact that rested on it is then left out of emails until it is found again.
+- The source for quotes is the text extracted from the delivered HTML by fixed rules, never a summary.
+- This process fetches almost nothing itself (Firecrawl does); what it does fetch is checked at connection time.
+- Research stays one job with two resumable steps rather than two jobs: the state between them is the page
+  versions, which were already stored.
+
+## D85. The email's limits are refusals, and the checker is checked (2026-12-22)
+
+Phase 6 of the migration brief.
+- 45 to 75 words for a first email is a hard limit at both ends. The earlier wide margin let through emails
+  the writer was told not to write.
+- What no website can show is refused by fixed rules, not left to a model's judgment: that a business does
+  something in one way only, that it lacks something, that it is losing something.
+- The independent check's own list of statements is compared with the writer's claims. Disagreement holds
+  the email. "Supported" counts only when it names evidence that is in the pack.
+- When the check cannot run, the email is held; the job does not fail and retry around it, and nothing is
+  marked verified.
+- Research stays one model call. Splitting it into an extraction call and a judgment call is a change of
+  cost and quality that needs a paid comparison first.
+
+## D86. One decision before every send, and three things that must agree before the product sends alone (2026-12-22)
+
+Phase 7 of the migration brief. Supersedes the part of D50 that let a workspace's setting alone switch on
+sending without a person.
+- Every send asks one function, which answers allowed, needs review or blocked. "Needs review" is for a
+  person to decide; the product itself treats it as no.
+- Sending on its own needs three things at once: the deployment's switch (off by default), the owner's own
+  recorded go-ahead (it ends after ninety days), and a mailbox of a kind it is allowed from. A consumer or
+  office mailbox (Gmail, Microsoft) is for mail a person sends; the deployment's operator may widen that
+  and then answers for it.
+- What the product records about a country's rules is short and says so. Unknown means a person decides.
+- An approval is of exact content. Anything that changes it (the text, the recipient, the offer, the
+  evidence) makes it another email, which was not approved.
+- "Sent" means the mail server took it. An attempt without an answer is "unknown" and is never repeated
+  without first asking the mailbox whether it went out.
+- Unsubscribing is a link and a button. No sentence is added to the email's body (D55 stands).

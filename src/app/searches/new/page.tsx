@@ -1,5 +1,5 @@
 import { desc, eq } from "drizzle-orm";
-import { getDb } from "@/db/client";
+import { getDb, firstRow } from "@/db/client";
 import { searches } from "@/db/schema";
 import { listProviders } from "@/lib/discovery";
 import { listPlaybooks } from "@/lib/industries";
@@ -10,8 +10,8 @@ import { DEFAULT_FILTERS } from "@/lib/search-input";
 import { workspaceId } from "@/lib/workspace";
 import { room } from "@/lib/usage";
 import { searchCostBasis } from "@/lib/search-cost-basis";
-import { getSettings, profileGaps } from "@/lib/settings";
-import { SearchForm, type PastSearch, type PlaybookOption, type SourceState } from "./search-form";
+import { getSettings, offersOf, profileGaps } from "@/lib/settings";
+import { SearchForm, type OfferOption, type PastSearch, type PlaybookOption, type SourceState } from "./search-form";
 
 export default async function NewSearchPage({ searchParams }: { searchParams: Promise<{ industry?: string; city?: string; region?: string; country?: string }> }) {
   const sp = await searchParams;
@@ -21,7 +21,7 @@ export default async function NewSearchPage({ searchParams }: { searchParams: Pr
   const playbooks: PlaybookOption[] = listPlaybooks().map((p) => ({ key: p.key, label: p.label, description: p.description, segments: p.segments.map((s) => ({ key: s.key, label: s.label, description: s.description })) }));
   // Start from the last search: people search the same kind of business in the next city far more often than something new.
   const db = await getDb();
-  const last = (await db.select().from(searches).where(eq(searches.workspaceId, await workspaceId())).orderBy(desc(searches.createdAt)).limit(1).get()) ?? null;
+  const last = (await db.select().from(searches).where(eq(searches.workspaceId, await workspaceId())).orderBy(desc(searches.createdAt)).limit(1).then(firstRow)) ?? null;
   const lastIndustry = last && playbooks.some((p) => p.key === last.industry) ? last.industry : null;
   const settings = await getSettings();
   const allowedFirst = settings.allowedCountries[0];
@@ -57,13 +57,17 @@ export default async function NewSearchPage({ searchParams }: { searchParams: Pr
     minLeadScore: String(DEFAULT_FILTERS.minLeadScore),
     autoInvestigateLimit: String(DEFAULT_FILTERS.autoInvestigateLimit ?? ""),
     providers: source.usable,
+    // The offer of the last search is the likeliest one for the next; the focus is said anew each time.
+    offerId: String(last?.filters?.offerId ?? "main"),
+    lookFor: "",
   };
+  const offers: OfferOption[] = offersOf(settings).map((o) => ({ id: o.id, name: o.name, summary: o.offer.length > 140 ? `${o.offer.slice(0, 137).trimEnd()}…` : o.offer }));
   const cost = await searchCostBasis();
   // A customer sees what the search takes from their plan; only the product's own workspace sees what it costs to run.
   const [searchRoom, researchRoom] = [await room("searches"), await room("research")];
   const plan = searchRoom.limit === null || researchRoom.limit === null ? null : { label: searchRoom.plan.label, searchesLeft: searchRoom.left, searchLimit: searchRoom.limit, researchLeft: researchRoom.left, researchLimit: researchRoom.limit };
   // Where was already searched, and for what: the form marks those cities and says so before a repeat.
-  const pastRows = await db.select({ industry: searches.industry, filters: searches.filters, country: searches.country, city: searches.city, at: searches.createdAt, stats: searches.stats }).from(searches).where(eq(searches.workspaceId, await workspaceId())).orderBy(desc(searches.createdAt)).limit(300).all();
+  const pastRows = await db.select({ industry: searches.industry, filters: searches.filters, country: searches.country, city: searches.city, at: searches.createdAt, stats: searches.stats }).from(searches).where(eq(searches.workspaceId, await workspaceId())).orderBy(desc(searches.createdAt)).limit(300);
   const past: PastSearch[] = pastRows.map((r) => ({ industry: r.industry, custom: r.filters?.customCategory ?? null, country: r.country, city: r.city, at: r.at, created: r.stats?.created ?? null }));
   const { allowedCountries } = settings;
   const homeTown = home?.city ? (findPlace(home.country, home.region || null, home.city) ?? findPlace(home.country, null, home.city)) : null;
@@ -71,7 +75,7 @@ export default async function NewSearchPage({ searchParams }: { searchParams: Pr
   return (
     <>
       <PageHeader crumbs={[{ href: "/searches", label: "Discover" }, { label: "New search" }]} title="Find businesses" />
-      <SearchForm profile={profile} playbooks={playbooks} source={source} countries={listCountries()} initialRegions={listRegions(country)} cost={cost} plan={plan} aiEnabled={cfg.ai.enabled} firecrawlEnabled={cfg.firecrawl.enabled} defaults={defaults} allowedCountries={allowedCountries} past={past} />
+      <SearchForm offers={offers} profile={profile} playbooks={playbooks} source={source} countries={listCountries()} initialRegions={listRegions(country)} cost={cost} plan={plan} aiEnabled={cfg.ai.enabled} firecrawlEnabled={cfg.firecrawl.enabled} defaults={defaults} allowedCountries={allowedCountries} past={past} />
     </>
   );
 }

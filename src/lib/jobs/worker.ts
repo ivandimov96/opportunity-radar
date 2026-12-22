@@ -3,15 +3,13 @@
  * with backoff for retryable errors, and a global singleton guard so dev-mode
  * module reloads never start a second loop.
  */
-import { getConfig } from "@/lib/config";
 import { ProviderError } from "@/lib/discovery/types";
-import { claimNextJob, completeJob, failJob, recoverStaleJobs, typesRunning, updateJobProgress, type JobRow, type JobType } from "./queue";
-import os from "node:os";
+import { claimNextJob, completeJob, deferJob, failJob, updateJobProgress, type JobRow, type JobType } from "./queue";
+import { UnknownJobVersionError, payloadOf } from "./contracts";
 import { handleDiscoverSearch, handleGenerateOutreach, handleInvestigateBusiness, markJobTimedOut, NonRetryableError, RetryableError, type ProgressFn } from "./handlers";
 import { handleProcessReply, handleSendEmail, handleSyncMailbox } from "./mail-handlers";
-import { runScheduler } from "./scheduler";
-import { FIRST_WORKSPACE_ID } from "@/db/schema";
 import { runInWorkspace } from "@/lib/workspace";
+import { log } from "@/lib/log";
 
 const HANDLERS: Record<JobType, (job: JobRow, progress: ProgressFn, signal: AbortSignal) => Promise<void>> = {
   discover_search: handleDiscoverSearch,
@@ -22,12 +20,22 @@ const HANDLERS: Record<JobType, (job: JobRow, progress: ProgressFn, signal: Abor
   process_reply: handleProcessReply,
 };
 
-/** Jobs that must not run side by side: one email leaves at a time, one inbox read at a time. */
-const TYPE_LIMITS: Partial<Record<JobType, number>> = { send_email: 1, sync_mailbox: 1 };
-const SCHEDULER_EVERY_MS = 60_000;
 
-type WorkerState = { running: boolean; active: number; byType: Record<string, number>; lastSchedule: number; timer?: NodeJS.Timeout; id: string; stop?: () => void };
-const g = globalThis as unknown as { __radarWorker?: WorkerState };
+/** How long a provider asked us to wait, when its refusal said so (a "Retry-After" header, in seconds or as a date). */
+export function retryAfterMsOf(err: unknown): number | null {
+  for (let cur: unknown = err, i = 0; cur && i < 4; cur = (cur as { cause?: unknown }).cause, i++) {
+    const e = cur as { retryAfterMs?: unknown; headers?: unknown };
+    if (typeof e.retryAfterMs === "number" && e.retryAfterMs > 0) return e.retryAfterMs;
+    const h = e.headers as { get?: (k: string) => string | null } | Record<string, string> | undefined;
+    const raw = h ? (typeof (h as { get?: unknown }).get === "function" ? (h as { get: (k: string) => string | null }).get("retry-after") : (h as Record<string, string>)["retry-after"]) : null;
+    if (!raw) continue;
+    const seconds = Number(raw);
+    if (Number.isFinite(seconds) && seconds > 0) return seconds * 1000;
+    const at = Date.parse(raw);
+    if (Number.isFinite(at) && at > Date.now()) return at - Date.now();
+  }
+  return null;
+}
 
 function isRetryable(err: unknown) {
   if (err instanceof NonRetryableError) return false;
@@ -51,6 +59,17 @@ async function runJobHere(job: JobRow) {
     await failJob(job, `Unknown job type ${job.type}`, false);
     return;
   }
+  // The payload against the job's contract, before anything is done with it (contracts.ts).
+  try {
+    job = { ...job, payload: payloadOf(job.type as JobType, job.payload) };
+  } catch (err) {
+    const msg = describeError(err);
+    // A version from a newer release: left for a worker that knows it. Anything else that does not fit will not fit on a second try either.
+    if (err instanceof UnknownJobVersionError) await deferJob(job, msg);
+    else await failJob(job, msg, false);
+    log.warn("worker", "job not run", { job: job.id, type: job.type, workspace: job.workspaceId }, msg);
+    return;
+  }
   try {
     const limit = JOB_TIMEOUT_MS[job.type] ?? 10 * 60_000;
     // The timeout aborts the handler's network work through the signal; handlers check it before persisting.
@@ -71,9 +90,11 @@ async function runJobHere(job: JobRow) {
     await completeJob(job.id);
   } catch (err) {
     const msg = describeError(err);
-    const outcome = await failJob(job, msg, isRetryable(err));
+    const outcome = await failJob(job, msg, isRetryable(err), retryAfterMsOf(err));
     if (err instanceof JobTimeoutError) await markJobTimedOut(job, msg).catch(() => {});
-    console.warn(`[worker] job ${job.type}/${job.id} ${outcome}: ${msg}`);
+    // The reason as it is stored on the job (for the operator, in the product) is the whole one; the log line is
+    // cleaned: no address, no link with a query, no long text.
+    log.warn("worker", "job ended", { job: job.id, type: job.type, workspace: job.workspaceId, attempt: job.attempts, outcome }, msg);
   }
 }
 
@@ -92,88 +113,18 @@ export function describeError(err: unknown): string {
   return parts.filter((p, i) => p && parts.indexOf(p) === i).join(" ← ");
 }
 
-export interface DrainOptions {
-  /** Stop taking new jobs after this long: a serverless function has a fixed time to live. */
-  budgetMs?: number;
-  /** Jobs run side by side (a hosted database only: the local file has one connection and tests run one at a time). */
-  lanes?: number;
-  /** Other processes may be draining the same queue: keep "one send, one inbox read at a time" across all of them. */
-  shared?: boolean;
-}
-
 /**
- * Process queued jobs until none are claimable. Used by tests, the scripts and, where no worker lives
- * (serverless), by the request that queued the work and by the regular tick (`tick.ts`).
+ * Runs queued jobs in THIS process until none can be taken. For tests and one-off scripts only: the worker
+ * process (apps/worker/main.ts) is what runs the queue. Should both be at work on one database, each job is
+ * still run once: whoever takes it first has it.
  */
-export async function drainQueue(types: JobType[] = Object.keys(HANDLERS) as JobType[], max = 100, opts: DrainOptions = {}) {
-  const until = opts.budgetMs ? Date.now() + opts.budgetMs : Number.POSITIVE_INFINITY;
-  const limited = types.filter((t) => TYPE_LIMITS[t] !== undefined);
+export async function drainQueue(types: JobType[] = Object.keys(HANDLERS) as JobType[], max = 100) {
   let n = 0;
-  const lane = async (mine: JobType[]) => {
-    while (n < max && Date.now() < until) {
-      const busy = opts.shared ? await typesRunning(mine.filter((t) => limited.includes(t)), JOB_TIMEOUT_MS) : [];
-      const free = mine.filter((t) => !busy.includes(t));
-      const job = free.length ? await claimNextJob("drain", free) : null;
-      if (!job) break;
-      n++;
-      await runJob(job);
-    }
-  };
-  // Only the first lane takes the jobs that must not run side by side.
-  await Promise.all([lane(types), ...Array.from({ length: Math.max(1, opts.lanes ?? 1) - 1 }, () => lane(types.filter((t) => !limited.includes(t))))]);
+  while (n < max) {
+    const job = await claimNextJob("drain", types);
+    if (!job) break;
+    n++;
+    await runJob(job);
+  }
   return n;
-}
-
-export function startWorker(opts: { pollMs?: number } = {}) {
-  if (g.__radarWorker?.running) return g.__radarWorker;
-  const cfg = getConfig();
-  const state: WorkerState = { running: true, active: 0, byType: {}, lastSchedule: 0, id: `worker-${process.pid}-${Math.random().toString(36).slice(2, 8)}@${os.hostname()}` };
-  g.__radarWorker = state;
-  const maxConcurrent = cfg.RESEARCH_CONCURRENCY;
-  void recoverStaleJobs().catch((err) => console.warn("[worker] stale recovery failed", err));
-  let ticking = false;
-  const tick = async () => {
-    if (!state.running || ticking) return;
-    ticking = true;
-    try {
-      if (Date.now() - state.lastSchedule >= SCHEDULER_EVERY_MS) {
-        state.lastSchedule = Date.now();
-        // The scheduler is the system's own: it looks across workspaces and queues each job as the workspace of its business.
-        await runInWorkspace(FIRST_WORKSPACE_ID, () => runScheduler()).catch((err) => console.warn("[worker] scheduler failed", err));
-      }
-      while (state.active < maxConcurrent) {
-        const types = (Object.keys(HANDLERS) as JobType[]).filter((t) => (state.byType[t] ?? 0) < (TYPE_LIMITS[t] ?? Number.POSITIVE_INFINITY));
-        const job = await claimNextJob(state.id, types);
-        if (!job) break;
-        state.active++;
-        state.byType[job.type] = (state.byType[job.type] ?? 0) + 1;
-        void runJob(job).finally(() => {
-          state.active--;
-          state.byType[job.type] = Math.max(0, (state.byType[job.type] ?? 1) - 1);
-        });
-      }
-    } catch (err) {
-      console.warn("[worker] tick failed", err);
-    } finally {
-      ticking = false;
-    }
-  };
-  state.timer = setInterval(tick, opts.pollMs ?? 1500);
-  state.timer.unref?.();
-  state.stop = () => {
-    state.running = false;
-    if (state.timer) clearInterval(state.timer);
-  };
-  console.log(`[worker] started (${state.id}), concurrency ${maxConcurrent}`);
-  void tick();
-  return state;
-}
-
-export function stopWorker() {
-  g.__radarWorker?.stop?.();
-  g.__radarWorker = undefined;
-}
-
-export function workerStatus() {
-  return g.__radarWorker ? { running: g.__radarWorker.running, active: g.__radarWorker.active, id: g.__radarWorker.id } : { running: false, active: 0, id: null };
 }

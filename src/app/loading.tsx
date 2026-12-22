@@ -7,10 +7,10 @@
 import { cookies } from "next/headers";
 import { BrandLoader } from "@/components/brand-loader";
 import { DashboardSkeleton } from "@/components/page-skeleton";
-import { SESSION_COOKIE, WELCOME_COOKIE } from "@/lib/auth/token";
+import { WELCOME_COOKIE, sessionCookieOf } from "@/lib/auth/token";
 
 export default async function Loading() {
   const jar = await cookies();
-  const arriving = !jar.has(SESSION_COOKIE) || jar.has(WELCOME_COOKIE);
+  const arriving = !sessionCookieOf(jar) || jar.has(WELCOME_COOKIE);
   return arriving ? <BrandLoader /> : <DashboardSkeleton />;
 }

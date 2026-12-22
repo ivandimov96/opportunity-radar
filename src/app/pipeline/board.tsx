@@ -104,7 +104,6 @@ const MOVE_TARGETS = PIPELINE_STAGES.filter((s) => s.key !== "researching");
 const STAGES = new Set<string>(PIPELINE_STAGES.map((s) => s.key));
 const label = (k: PipelineStage) => PIPELINE_STAGES.find((s) => s.key === k)?.label ?? k;
 /** Drop targets: a stage's tile ("tile:<stage>") and its section ("zone:<stage>"). Card ids are business ids (UUIDs), which never collide with these. */
-const tileId = (stage: PipelineStage) => `tile:${stage}`;
 const zoneId = (stage: PipelineStage) => `zone:${stage}`;
 const stageOf = (id: UniqueIdentifier): PipelineStage | null => {
   if (typeof id !== "string") return null;

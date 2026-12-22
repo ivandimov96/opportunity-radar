@@ -21,14 +21,14 @@ describe("stored pages", () => {
   async function seed(opts: { finalHost: string; ageDays?: number }) {
     const db = await getDb();
     const startedAt = new Date(Date.now() - (opts.ageDays ?? 0) * 86_400_000).toISOString();
-    await db.insert(businesses).values({ id: "b1", name: "Austin Automotive Specialists", nameNormalized: "austin automotive specialists", industry: "auto_repair", firstProvider: "csv", website: "https://austinautomotivespecialists.com", websiteDomain: "austinautomotivespecialists.com", createdAt: startedAt, updatedAt: startedAt }).run();
-    await db.insert(investigations).values({ id: "inv1", businessId: "b1", status: "done", startedAt, finishedAt: startedAt }).run();
+    await db.insert(businesses).values({ id: "b1", name: "Austin Automotive Specialists", nameNormalized: "austin automotive specialists", industry: "auto_repair", firstProvider: "csv", website: "https://austinautomotivespecialists.com", websiteDomain: "austinautomotivespecialists.com", createdAt: startedAt, updatedAt: startedAt });
+    await db.insert(investigations).values({ id: "inv1", businessId: "b1", status: "done", startedAt, finishedAt: startedAt });
     const rows = [
       { id: "p1", url: "https://austinautomotivespecialists.com", finalUrl: `https://${opts.finalHost}/auto-group/austins`, kind: "home" },
       { id: "p2", url: `https://${opts.finalHost}/services`, finalUrl: `https://${opts.finalHost}/services`, kind: "services" },
       { id: "p3", url: "https://tracker.example/pixel", finalUrl: "https://tracker.example/pixel", kind: "other" },
     ];
-    for (const r of rows) await db.insert(pages).values({ ...r, investigationId: "inv1", businessId: "b1", statusCode: 200, html: HTML(r.kind), credits: 1 }).run();
+    for (const r of rows) await db.insert(pages).values({ ...r, investigationId: "inv1", businessId: "b1", statusCode: 200, html: HTML(r.kind), credits: 1 });
   }
 
   it("reuses pages on the recorded website", async () => {

@@ -1,100 +1,181 @@
 /**
- * Database access via libSQL (SQLite-compatible). Works against a local file
- * in development (`file:./data/radar.db`) and a hosted Turso database in the
- * cloud (`libsql://...` + auth token). Migrations run once per process before
- * the first query. All queries are async.
+ * Database access: PostgreSQL through node-postgres and Drizzle.
+ *
+ * The application connects as a restricted role (`radar_app`: no DDL, no BYPASSRLS). It never migrates:
+ * `pnpm db:migrate` does, with the owner's address (DATABASE_OWNER_URL), before the application starts.
+ *
+ * Every statement sent through `getDb()` runs in a short transaction of its own that names the workspace
+ * the code is acting for (src/db/scope.ts). So a query can never see another workspace's rows, whatever it
+ * says, and nothing of one request stays on a pooled connection for the next. Statements that belong
+ * together use `inTransaction`, which names the workspace once for all of them.
  */
-import { createClient, type Client } from "@libsql/client";
-import { drizzle, type LibSQLDatabase } from "drizzle-orm/libsql";
-import { migrate } from "drizzle-orm/libsql/migrator";
-import fs from "node:fs";
+import { sql } from "drizzle-orm";
+import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
+import { migrate } from "drizzle-orm/node-postgres/migrator";
 import path from "node:path";
+import pg from "pg";
 import * as schema from "./schema";
-import { getConfig } from "@/lib/config";
+import { currentScope, scopeStore } from "./scope";
 
-export type Db = LibSQLDatabase<typeof schema>;
-
-type Holder = { client?: Client; db?: Db; ready?: Promise<Db>; key?: string };
-const g = globalThis as unknown as { __radarDb?: Holder };
-if (!g.__radarDb) g.__radarDb = {};
-
-export function databaseUrl(): { url: string; authToken?: string; local: boolean } {
-  const cfg = getConfig();
-  if (cfg.TURSO_DATABASE_URL) return { url: cfg.TURSO_DATABASE_URL, authToken: cfg.TURSO_AUTH_TOKEN, local: false };
-  const p = cfg.DATABASE_PATH;
-  if (p === ":memory:") return { url: ":memory:", local: true };
-  return { url: `file:${path.resolve(p)}`, local: true };
+// Counts and sums come back from PostgreSQL as bigint and numeric, which the driver hands over as text.
+// Every such figure in this application fits a JavaScript number (rows, credits, cents of a dollar), and the
+// code has always treated them as numbers. This is set on the application's own connections only (see
+// ScopedPool), never on the driver as a whole: the worker library shares the driver and reads its own tables
+// its own way.
+const AS_NUMBER = new Set<number>([pg.types.builtins.INT8, pg.types.builtins.NUMERIC]);
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function withNumbers(args: any[]): any[] {
+  const q = args[0];
+  if (!q || typeof q !== "object") return args;
+  const base = q.types ?? pg.types;
+  return [{ ...q, types: { getTypeParser: (oid: number, format?: string) => (AS_NUMBER.has(oid) ? Number : base.getTypeParser(oid, format)) } }, ...args.slice(1)];
 }
-
-function migrationsFolder() {
-  // The app always runs from the repository root (dev, start, tests, worker, serverless bundle).
-  return path.join(process.cwd(), "drizzle");
-}
-
-/** Serverless without a hosted database: start every instance from the bundled snapshot, when there is one. */
-function seedFromSnapshot(filePath: string) {
-  const cfg = getConfig();
-  if (!cfg.serverless || cfg.TURSO_DATABASE_URL || fs.existsSync(filePath)) return;
-  const snapshot = path.resolve(/*turbopackIgnore: true*/ process.cwd(), cfg.DATABASE_SNAPSHOT);
-  if (!fs.existsSync(snapshot)) return;
-  fs.copyFileSync(snapshot, filePath);
-  console.log(`[db] started from the bundled snapshot ${cfg.DATABASE_SNAPSHOT}`);
-}
-
-async function open(target: { url: string; authToken?: string; local: boolean }): Promise<Db> {
-  if (target.local && target.url.startsWith("file:")) {
-    const filePath = target.url.slice(5);
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    seedFromSnapshot(filePath);
+/** A checked-out connection of the application reads counts and sums as numbers, whoever sends the statement. */
+function ownConnection<C extends pg.PoolClient>(client: C): C {
+  const c = client as C & { __radarNumbers?: boolean };
+  if (!c.__radarNumbers) {
+    const query = c.query.bind(c);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    c.query = ((...args: any[]) => (query as any)(...withNumbers(args))) as typeof c.query;
+    c.__radarNumbers = true;
   }
-  // Local files use ONE connection per process. The driver's busy wait is synchronous (it blocks
-  // the event loop), so two pooled connections contending for SQLite's single write lock inside one
-  // process can starve each other (observed: a job-claim transaction held open for the whole busy
-  // timeout while a handler's write spun). With one connection every statement is queued
-  // asynchronously by the pool instead. Consequence: no multi-statement transactions anywhere
-  // (a statement issued while a transaction holds the connection is rejected); atomic multi-row
-  // writes use `db.batch`, which runs its statements back to back on the connection.
-  const client = createClient({ url: target.url, authToken: target.authToken, intMode: "number", ...(target.local ? { concurrency: 1 } : {}) });
-  if (target.local) await client.execute("PRAGMA journal_mode = WAL").catch(() => {});
-  await client.execute("PRAGMA foreign_keys = ON").catch(() => {});
-  const db = drizzle(client, { schema });
-  await migrate(db, { migrationsFolder: migrationsFolder() });
-  const holder = g.__radarDb!;
-  holder.client = client;
-  holder.db = db;
-  return db;
+  return c;
 }
 
-/** Returns the migrated database handle (memoized per process). */
-export function getDb(): Promise<Db> {
-  const holder = g.__radarDb!;
-  const target = databaseUrl();
-  const key = `${target.url}|${target.authToken ? "token" : ""}`;
-  if (holder.ready && holder.key === key) return holder.ready;
-  holder.client?.close();
-  holder.key = key;
+export type Db = NodePgDatabase<typeof schema>;
+/** A transaction with its workspace already named. */
+export type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+export const MIGRATIONS = path.join(process.cwd(), "drizzle", "pg");
+const WORKSPACE_ID = /^[A-Za-z0-9_-]{1,64}$/;
+/** Opens the transaction and names its scope in one round trip. The id is checked against WORKSPACE_ID first, so it is safe as a literal. */
+const openScope = (workspaceId: string | null, system: boolean) => `begin; select set_config('app.workspace_id', '${workspaceId ?? ""}', true), set_config('app.scope', '${system ? "system" : ""}', true)`;
+
+/** Local development and tests: the disposable cluster of scripts/pg-local.sh, on loopback. */
+const LOCAL_PORT = process.env.RADAR_PG_PORT ?? "54329";
+/** The owner of the schema on the local cluster: runs migrations, is no superuser and does not bypass row-level security. */
+export const LOCAL_OWNER_ROLE = "radar_owner";
+export const LOCAL_APP_ROLE = "radar_app_local";
+/** The sign-in's own login on the local cluster (role radar_auth; src/lib/auth/db.ts). */
+export const LOCAL_AUTH_ROLE = "radar_auth_local";
+/** The worker's own login on the local cluster: it runs the queue (role radar_worker). */
+export const LOCAL_WORKER_ROLE = "radar_worker_local";
+export const localUrl = (database: string, role = LOCAL_APP_ROLE) => `postgres://${role}@127.0.0.1:${LOCAL_PORT}/${database}`;
+
+export function databaseUrl(): string {
+  const url = process.env.DATABASE_URL?.trim();
+  if (url) return url;
+  if (process.env.NODE_ENV === "production" && process.env.APP_ENV !== "test") throw new Error("DATABASE_URL is not set. Production needs the address of its PostgreSQL database (the application role, not the owner).");
+  return localUrl("radar_dev");
+}
+
+/**
+ * A pool whose every plain statement is wrapped in `begin; set scope; <statement>; commit` on one
+ * connection. `connect()` is the pool's own: a checked-out client is raw, and whoever checks one out
+ * (inTransaction) names the scope itself.
+ */
+class ScopedPool extends pg.Pool {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  override connect(...args: any[]): any {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    if (args.length) return (super.connect as any)(...args);
+    return super.connect().then(ownConnection);
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  override query(...args: any[]): any {
+    return (async () => {
+      const scope = await currentScope();
+      if (scope.workspaceId && !WORKSPACE_ID.test(scope.workspaceId)) throw new Error("Not a workspace id");
+      const client = await this.connect();
+      try {
+        await client.query(openScope(scope.workspaceId, scope.system));
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const result = await (client.query as any)(...args);
+        await client.query("commit");
+        return result;
+      } catch (err) {
+        await client.query("rollback").catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+    })();
+  }
+}
+
+type Holder = { pool?: pg.Pool; db?: Db; url?: string };
+const g = globalThis as unknown as { __radarPg?: Holder };
+if (!g.__radarPg) g.__radarPg = {};
+
+function open(url: string): Db {
+  const holder = g.__radarPg!;
+  const pool = new ScopedPool({ connectionString: url, max: Number(process.env.DATABASE_POOL_MAX ?? 8), idleTimeoutMillis: 30_000, connectionTimeoutMillis: 10_000 });
+  // A broken idle connection must not take the process down; the next statement gets a fresh one.
+  pool.on("error", (err) => console.warn("[db] idle connection lost:", err.message));
+  holder.pool = pool;
+  holder.url = url;
+  holder.db = drizzle(pool, { schema });
+  return holder.db;
+}
+
+/** The database handle (one pool per process). Async because every caller already awaits it. */
+export async function getDb(): Promise<Db> {
+  const holder = g.__radarPg!;
+  const url = databaseUrl();
+  if (holder.db && holder.url === url) return holder.db;
+  await holder.pool?.end().catch(() => {});
+  return open(url);
+}
+
+/**
+ * Several statements as one unit, in the workspace the code is acting for. Use it where the statements
+ * belong together (all or nothing), in place of the old `db.batch`.
+ */
+export async function inTransaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T> {
+  const db = await getDb();
+  const scope = await currentScope();
+  if (scope.workspaceId && !WORKSPACE_ID.test(scope.workspaceId)) throw new Error("Not a workspace id");
+  return db.transaction(async (tx) => {
+    await tx.execute(sql`select set_config('app.workspace_id', ${scope.workspaceId ?? ""}, true), set_config('app.scope', ${scope.system ? "system" : ""}, true)`);
+    // Statements inside go through `tx`. Should any still reach for getDb(), it keeps the same scope.
+    return scopeStore.run({ workspaceId: scope.workspaceId ?? undefined, system: scope.system }, async () => await fn(tx));
+  });
+}
+
+/**
+ * Statements that belong together, all or nothing, in one transaction: `batch((db) => [stmt, stmt])`.
+ * The `db` given to the builder is the transaction, so the statements must be built from it.
+ */
+export async function batch(build: (db: Tx) => readonly PromiseLike<unknown>[]): Promise<unknown[]> {
+  return inTransaction(async (tx) => {
+    const out: unknown[] = [];
+    for (const statement of build(tx)) out.push(await statement);
+    return out;
+  });
+}
+
+/** Applies every pending migration with the owner's address. Never called by a web request. */
+export async function migrateDatabase(ownerUrl: string): Promise<void> {
+  const pool = new pg.Pool({ connectionString: ownerUrl, max: 1 });
+  try {
+    await migrate(drizzle(pool, { schema }), { migrationsFolder: MIGRATIONS });
+  } finally {
+    await pool.end();
+  }
+}
+
+/** Closes the pool (scripts and tests, before the process ends or the address changes). */
+export async function closeDatabase(): Promise<void> {
+  const holder = g.__radarPg!;
+  const pool = holder.pool;
+  holder.pool = undefined;
   holder.db = undefined;
-  holder.ready = open(target);
-  return holder.ready;
+  holder.url = undefined;
+  await pool?.end().catch(() => {});
 }
 
-/** Test helper: open a fresh database (in-memory by default). */
-export function openDatabase(filePath?: string): Promise<Db> {
-  if (filePath) process.env.DATABASE_PATH = filePath;
-  const holder = g.__radarDb!;
-  holder.client?.close();
-  holder.ready = undefined;
-  holder.key = undefined;
-  return getDb();
-}
-
-export function closeDatabase() {
-  const holder = g.__radarDb!;
-  holder.client?.close();
-  holder.client = undefined;
-  holder.db = undefined;
-  holder.ready = undefined;
-  holder.key = undefined;
-}
+/** The first row of a result, or undefined: what `.get()` gave on the old engine. */
+export const firstRow = <T>(rows: T[]): T | undefined => rows[0];
 
 export { schema };

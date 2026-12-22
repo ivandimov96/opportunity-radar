@@ -3,6 +3,7 @@
  * independent claim check → ready / needs review, then the operator's review
  * operations. The model is mocked at the client boundary; nothing is sent.
  */
+import { firstRow } from "@/db/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DISTINCT_BODIES } from "../fixtures/emails";
 import { eq } from "drizzle-orm";
@@ -22,6 +23,7 @@ import { approveAllReady, approveDraft, excludeDraft, restoreDraft, saveDraftEdi
 import { addSuppression, isSuppressed } from "@/lib/email/suppression";
 import { getSettings, missingSenderDetails, saveSettings } from "@/lib/settings";
 import { ensureProspect } from "@/lib/pipeline/prospects";
+import { attachEvidence } from "../fixtures/evidence";
 
 const BODY = `Hi Northside Air team,
 
@@ -35,12 +37,14 @@ const OTHER_BODY = `Hi Second Air team,
 
 Every system replacement at yours begins with a free estimate at the customer's home.
 
-Ivan here. I'd build a page where your customers choose the time of that visit on their own, next to what you run today, so the office spends less of the day on the phone.
+Ivan here. I'd build a page where your customers choose the time of that visit on their own. The office would spend less of the day on the phone.
 
 Would a short mock-up of it be useful?`;
 const CLAIMS = [{ text: "every system replacement starts with a free in-home estimate", fact_keys: ["o1"] }];
 const usage = (cost: number) => ({ input: 10, output: 10, cacheRead: 0, cacheWrite: 0, costUsd: cost });
-const written = (subject: string, body = BODY) => ({ data: { subject, body, claims: CLAIMS }, model: "writer-model", usage: usage(0.02) });
+/** The claim a body makes, as its writer would list it: the sentence about the estimate, in that body's own words. */
+const claimsFor = (body: string) => (body.includes(CLAIMS[0].text) ? CLAIMS : [{ text: (body.split(/(?<=[.?!])\s+|\n+/).find((s) => /estimate/i.test(s)) ?? "").replace(/[.?!]$/, ""), fact_keys: ["o1"] }].filter((c) => c.text));
+const written = (subject: string, body = BODY) => ({ data: { subject, body, claims: claimsFor(body) }, model: "writer-model", usage: usage(0.02) });
 const checked = (unsupported: string[] = [], tone: string[] = []) => ({ data: { statements: [{ text: "every system replacement starts with a free in-home estimate", verdict: "supported", evidence: ["o1"], note: "" }, ...unsupported.map((text) => ({ text, verdict: "unsupported", evidence: [], note: "not in the research" }))], tone_problems: tone }, model: "check-model", usage: usage(0.005) });
 
 /** Routes the mocked model by stage and records the calls. */
@@ -50,6 +54,7 @@ function model(script: { outreach: unknown[]; check: unknown[] }) {
     calls.push({ stage: call.stage, user: call.user, system: call.system });
     const next = script[call.stage].shift();
     if (!next) throw new Error(`unexpected ${call.stage} call`);
+    if (next instanceof Error) throw next;
     return next;
   });
   return calls;
@@ -59,20 +64,21 @@ describe("outreach engine", () => {
   let db: Awaited<ReturnType<typeof useTempDb>>;
   const seed = async (name: string, email: string | null, extra: Partial<typeof businesses.$inferInsert> = {}) => {
     const id = newId();
-    await db.insert(businesses).values({ id, name, nameNormalized: name.toLowerCase(), industry: "home_services", firstProvider: "csv", country: "US", city: "Houston", region: "TX", website: `https://${id}.example`, status: "profiled", verdict: "qualified", email, emailSource: email ? "site" : null, emailStatus: email ? "valid" : null, ...extra }).run();
+    await db.insert(businesses).values({ id, name, nameNormalized: name.toLowerCase(), industry: "home_services", firstProvider: "csv", country: "US", city: "Houston", region: "TX", website: `https://${id}.example`, status: "profiled", verdict: "qualified", email, emailSource: email ? "site" : null, emailStatus: email ? "valid" : null, ...extra });
     await ensureProspect(id);
     await db.insert(facts).values([
       { id: newId(), businessId: id, key: "maintenance_plans", status: "verified", value: "Comfort Club membership", evidenceQuote: "Join our Comfort Club", sourceUrl: "https://x.example/", method: "ai" },
       { id: newId(), businessId: id, key: "booking_tool", status: "not_found", value: null, evidenceQuote: null, sourceUrl: null, method: "detected" },
-    ]).run();
-    await db.insert(observations).values({ id: newId(), businessId: id, ref: "o1", kind: "process", statement: "Replacements start with a free in-home estimate.", evidenceQuote: "We schedule a free in-home estimate for every system replacement", sourceUrl: "https://x.example/services" }).run();
+    ]);
+    await db.insert(observations).values({ id: newId(), businessId: id, ref: "o1", kind: "process", statement: "Replacements start with a free in-home estimate.", evidenceQuote: "We schedule a free in-home estimate for every system replacement", sourceUrl: "https://x.example/services" });
     const inv = newId();
     const { investigations } = await import("@/db/schema");
-    await db.insert(investigations).values({ id: inv, businessId: id, status: "done" }).run();
-    await db.insert(opportunities).values({ id: newId(), investigationId: inv, businessId: id, category: "online_booking", title: "Estimate visit scheduling", problemHypothesis: "Visits may be booked by phone.", proposedSolution: "A scheduling flow for estimate visits.", supportingFactKeys: ["o1", "booking_tool"], assumptions: [], validationQuestions: ["How are estimate visits booked today?"], implementationEffort: "small", reusability: "high", risks: [], attractivenessScore: 80, confidenceScore: 75, scoreBreakdown: { attractiveness: [], confidence: [], notes: [] }, rank: 1, source: "ai", role: "primary", components: [{ name: "Slot picker", description: "Customers choose a visit slot.", evidence: ["o1"] }], whyRelevant: "Every replacement starts with a visit.", salesAngle: "Every replacement starts with a home visit; people could pick the time themselves.", expectedValue: "Fewer calls to arrange visits." }).run();
+    await db.insert(investigations).values({ id: inv, businessId: id, status: "done" });
+    await db.insert(opportunities).values({ id: newId(), investigationId: inv, businessId: id, category: "online_booking", title: "Estimate visit scheduling", problemHypothesis: "Visits may be booked by phone.", proposedSolution: "A scheduling flow for estimate visits.", supportingFactKeys: ["o1", "booking_tool"], assumptions: [], validationQuestions: ["How are estimate visits booked today?"], implementationEffort: "small", reusability: "high", risks: [], attractivenessScore: 80, confidenceScore: 75, scoreBreakdown: { attractiveness: [], confidence: [], notes: [] }, rank: 1, source: "ai", role: "primary", components: [{ name: "Slot picker", description: "Customers choose a visit slot.", evidence: ["o1"] }], whyRelevant: "Every replacement starts with a visit.", salesAngle: "Every replacement starts with a home visit; people could pick the time themselves.", expectedValue: "Fewer calls to arrange visits." });
+    await attachEvidence(id);
     return id;
   };
-  const draftOf = async (id: string) => (await db.select().from(outreachDrafts).where(eq(outreachDrafts.businessId, id)).all()).filter((d) => d.status !== "archived");
+  const draftOf = async (id: string) => (await db.select().from(outreachDrafts).where(eq(outreachDrafts.businessId, id))).filter((d) => d.status !== "archived");
 
   beforeEach(async () => {
     resetEnv({ ANTHROPIC_API_KEY: "test-key" });
@@ -87,17 +93,21 @@ describe("outreach engine", () => {
     await enqueueOutreach(id);
     expect(await drainQueue(["generate_outreach"])).toBe(1);
     const [d] = await draftOf(id);
-    expect(d).toMatchObject({ status: "ready", step: 0, toEmail: "office@northside.example", subject: "Booking your in-home estimates", model: "writer-model", promptVersion: "outreach-14" });
+    expect(d).toMatchObject({ status: "ready", step: 0, toEmail: "office@northside.example", subject: "Booking your in-home estimates", model: "writer-model", promptVersion: "outreach-15" });
     expect(d.costUsd).toBeCloseTo(0.025);
     expect(d.validation).toMatchObject({ passed: true, checkedBy: "check-model" });
     expect(d.validation?.issues).toEqual([{ severity: "warn", code: "tone", message: "Tone: slightly formal" }]);
     expect(d.validation?.statements?.[0]).toMatchObject({ verdict: "supported", evidence: ["o1"] });
-    expect(d.claims).toEqual([{ text: CLAIMS[0].text, factKeys: ["o1"] }]);
-    const camp = await db.select().from(campaigns).all();
+    // The claim is stored with its place in the body and the evidence row behind the research it cites.
+    expect(d.claims).toEqual([{ text: CLAIMS[0].text, factKeys: ["o1"], start: BODY.indexOf(CLAIMS[0].text), end: BODY.indexOf(CLAIMS[0].text) + CLAIMS[0].text.length, evidenceIds: [expect.any(String)] }]);
+    expect(d.body.slice(d.claims[0].start, d.claims[0].end)).toBe(CLAIMS[0].text);
+    expect(d.validation?.versions).toEqual({ prompt: "outreach-15", checkPrompt: "check-4", schema: "email-2", validator: "checks-8" });
+    expect(d.validation?.checkMs).toBeGreaterThanOrEqual(0);
+    const camp = await db.select().from(campaigns);
     expect(camp).toHaveLength(1);
     expect(camp[0].status).toBe("open");
     expect(d.campaignId).toBe(camp[0].id);
-    expect((await db.select().from(prospects).where(eq(prospects.businessId, id)).get())!.stage).toBe("ready_to_contact");
+    expect((await db.select().from(prospects).where(eq(prospects.businessId, id)).then(firstRow))!.stage).toBe("ready_to_contact");
     // The writer saw the evidence with the business's own words, the sender, the greeting, and nothing measured.
     const w = calls.find((c) => c.stage === "outreach")!;
     expect(w.user).toContain('their words: "We schedule a free in-home estimate for every system replacement"');
@@ -108,11 +118,11 @@ describe("outreach engine", () => {
     // The idea reaches the writer in plain words; its parts are background, not a list to recite.
     expect(w.user).toContain("In plain words: Every replacement starts with a home visit; people could pick the time themselves.");
     expect(w.user).toMatch(/Background for you only, not for the email[\s\S]*Slot picker/);
-    expect(w.system).toMatch(/45 to 70 words/);
+    expect(w.system).toMatch(/45 to 75 words/);
     // Four short parts: what was seen as a plain fact (no praise), the offer said exactly, what it means for them, one small ask.
-    expect(w.system).toMatch(/ONE sentence \(20 words at most\)[\s\S]*do not praise it[\s\S]*the offer itself, said exactly[\s\S]*Do not wrap the offer in a question[\s\S]*End with exactly ONE question[\s\S]*Do not propose a call or a meeting unless that is the ask given[\s\S]*One idea only/);
+    expect(w.system).toMatch(/ONE sentence \(20 words at most\)[\s\S]*do not praise it[\s\S]*the offer itself, said exactly[\s\S]*Do not wrap the offer in a question[\s\S]*exactly ONE question[\s\S]*Do not propose a call or a meeting unless that is the ask given[\s\S]*No sentence longer than 22 words[\s\S]*One idea only/);
     // The writer is told to be the kind of seller the profile describes: a consultant is not made into a supplier.
-    expect(w.system).toMatch(/an adviser or consultant says what they help companies like this one with/);
+    expect(w.system).toMatch(/Advice or consulting: say what the sender helps companies like this one with/);
     expect(w.user).toContain("Booking link: (not used in a first email: include no links)");
     expect(w.user).not.toContain("A question worth asking them");
     expect(w.system).toMatch(/The subject decides whether the email is opened/);
@@ -121,6 +131,22 @@ describe("outreach engine", () => {
     const c = calls.find((x) => x.stage === "check")!;
     expect(c.user).toContain("EMAIL TO VERIFY");
     expect(c.user).not.toContain("fact_keys");
+  });
+
+  it("holds an email for a person when the independent check did not run, and does not write it again for that", async () => {
+    const { AiUnavailableError } = await import("@/lib/ai/client");
+    const id = await seed("Alpha Air", "office@alpha.example");
+    const calls = model({ outreach: [written("Booking your estimates")], check: [new AiUnavailableError("the provider is overloaded")] });
+    await enqueueOutreach(id);
+    await drainQueue(["generate_outreach"]);
+    const [d] = await draftOf(id);
+    // Written once; the check gave no verdict; nothing says "verified".
+    expect(calls.map((c) => c.stage)).toEqual(["outreach", "check"]);
+    expect(d.status).toBe("needs_review");
+    expect(d.validation).toMatchObject({ passed: false, checkFailure: "unavailable", checkedBy: null });
+    expect(d.validation?.statements).toBeUndefined();
+    expect(d.validation?.issues.map((i) => `${i.severity}:${i.code}`)).toEqual(["block:check_unavailable"]);
+    expect((await db.select().from(prospects).where(eq(prospects.businessId, id)).then(firstRow))!.stage).not.toBe("ready_to_contact");
   });
 
   it("rewrites once when the claim check finds an unsupported statement, and gives up into needs review when it still fails", async () => {
@@ -143,8 +169,8 @@ describe("outreach engine", () => {
     expect(dbr.status).toBe("needs_review");
     expect(dbr.validation?.passed).toBe(false);
     expect(dbr.validation?.issues.map((i) => i.code)).toContain("unsupported_statement");
-    expect((await db.select().from(prospects).where(eq(prospects.businessId, b)).get())!.stage).toBe("discovered");
-    const log = (await db.select().from(activities).where(eq(activities.businessId, b)).all()).map((x) => x.content).join(" ");
+    expect((await db.select().from(prospects).where(eq(prospects.businessId, b)).then(firstRow))!.stage).toBe("discovered");
+    const log = (await db.select().from(activities).where(eq(activities.businessId, b))).map((x) => x.content).join(" ");
     expect(log).toMatch(/needs review: Not supported by the research/);
   });
 
@@ -215,16 +241,16 @@ describe("outreach engine", () => {
     await restoreDraft(d.id);
     expect((await draftOf(id))[0].status).toBe("ready");
 
-    const camp = (await db.select().from(campaigns).get())!;
+    const camp = (await db.select().from(campaigns).then(firstRow))!;
     expect(await approveAllReady(camp.id)).toBe(2);
-    expect((await db.select().from(outreachDrafts).all()).filter((x) => x.status === "approved")).toHaveLength(2);
+    expect((await db.select().from(outreachDrafts)).filter((x) => x.status === "approved")).toHaveLength(2);
 
     // Regenerating with a note replaces the unsent email and passes the note to the writer.
     const calls = model({ outreach: [written("A warmer subject")], check: [checked()] });
     await enqueueOutreach(id, { feedback: "Make it warmer and mention the Comfort Club first." });
     await drainQueue(["generate_outreach"]);
     expect(calls[0].user).toContain("The sender asked for this change: Make it warmer");
-    const all = await db.select().from(outreachDrafts).where(eq(outreachDrafts.businessId, id)).all();
+    const all = await db.select().from(outreachDrafts).where(eq(outreachDrafts.businessId, id));
     expect(all.map((x) => x.status).sort()).toEqual(["archived", "ready"]);
     expect(calls[0].user).toMatch(/Other emails in this batch[\s\S]*Subject: Second subject/);
   });
@@ -245,11 +271,11 @@ describe("outreach engine", () => {
   it("lets the operator raise a different idea: roles swap, the unsent email is withdrawn, a sent one locks the choice", async () => {
     const { chooseIdea } = await import("@/lib/outreach/ideas");
     const id = await seed("Idea Air", "office@idea.example", { verdict: "qualified" });
-    const primary = (await db.select().from(opportunities).where(eq(opportunities.businessId, id)).get())!;
+    const primary = (await db.select().from(opportunities).where(eq(opportunities.businessId, id)).then(firstRow))!;
     const altId = newId();
-    await db.insert(opportunities).values({ ...primary, id: altId, category: "job_tracking", scope: "internal", title: "Every job on one board", role: "secondary", rank: 2, attractivenessScore: 70, confidenceScore: 66 }).run();
+    await db.insert(opportunities).values({ ...primary, id: altId, category: "job_tracking", scope: "internal", title: "Every job on one board", role: "secondary", rank: 2, attractivenessScore: 70, confidenceScore: 66 });
     const draftId = newId();
-    await db.insert(outreachDrafts).values({ id: draftId, businessId: id, step: 0, style: "personal", toEmail: "office@idea.example", subject: "S", body: BODY, claims: [], warnings: [], status: "ready" }).run();
+    await db.insert(outreachDrafts).values({ id: draftId, businessId: id, step: 0, style: "personal", toEmail: "office@idea.example", subject: "S", body: BODY, claims: [], warnings: [], status: "ready" });
 
     // A first email raises one idea only: the alternative is kept for the follow-up.
     const calls = model({ outreach: [written("Idea for your estimate visits")], check: [checked()] });
@@ -262,14 +288,14 @@ describe("outreach engine", () => {
     expect(followUpInput).toMatch(/A SECOND IDEA \(it can be the new angle of this follow-up[\s\S]*Every job on one board/);
 
     expect(await chooseIdea(id, altId)).toEqual({ ok: true, title: "Every job on one board", withdrawn: 1 });
-    const roles = Object.fromEntries((await db.select().from(opportunities).where(eq(opportunities.businessId, id)).all()).map((o) => [o.title, o.role]));
+    const roles = Object.fromEntries((await db.select().from(opportunities).where(eq(opportunities.businessId, id))).map((o) => [o.title, o.role]));
     expect(roles).toEqual({ "Estimate visit scheduling": "secondary", "Every job on one board": "primary" });
     expect(await draftOf(id)).toHaveLength(0); // the email written about the previous idea is withdrawn
-    const biz = (await db.select().from(businesses).where(eq(businesses.id, id)).get())!;
+    const biz = (await db.select().from(businesses).where(eq(businesses.id, id)).then(firstRow))!;
     expect(biz).toMatchObject({ bestAttractiveness: 70, bestConfidence: 66, statusMessage: "Qualified: Every job on one board" });
 
     // Once a first email is out, the idea it raised stays.
-    await db.insert(outreachDrafts).values({ id: newId(), businessId: id, step: 0, style: "personal", toEmail: "office@idea.example", subject: "S", body: BODY, claims: [], warnings: [], status: "sent", sentAt: new Date().toISOString() }).run();
+    await db.insert(outreachDrafts).values({ id: newId(), businessId: id, step: 0, style: "personal", toEmail: "office@idea.example", subject: "S", body: BODY, claims: [], warnings: [], status: "sent", sentAt: new Date().toISOString() });
     expect(await chooseIdea(id, primary.id)).toMatchObject({ ok: false, error: expect.stringMatching(/already emailed/) });
     expect(await chooseIdea(id, "missing")).toMatchObject({ ok: false });
   });
@@ -278,9 +304,9 @@ describe("outreach engine", () => {
     const { funnelForPeriod } = await import("@/lib/outreach/queries");
     const old = await seed("Old Air", "o@old.example", { verdict: "qualified" });
     const fresh = await seed("Fresh Air", "f@fresh.example", { verdict: "qualified" });
-    await db.update(businesses).set({ createdAt: "2026-10-01T10:00:00.000Z", investigatedAt: "2026-10-02T10:00:00.000Z" }).where(eq(businesses.id, old)).run();
-    await db.update(businesses).set({ createdAt: "2026-11-10T10:00:00.000Z", investigatedAt: "2026-11-11T10:00:00.000Z" }).where(eq(businesses.id, fresh)).run();
-    await db.insert(outreachDrafts).values({ id: newId(), businessId: fresh, step: 0, style: "personal", toEmail: "f@fresh.example", subject: "S", body: BODY, claims: [], warnings: [], status: "sent", sentAt: "2026-11-12T09:00:00.000Z" }).run();
+    await db.update(businesses).set({ createdAt: "2026-10-01T10:00:00.000Z", investigatedAt: "2026-10-02T10:00:00.000Z" }).where(eq(businesses.id, old));
+    await db.update(businesses).set({ createdAt: "2026-11-10T10:00:00.000Z", investigatedAt: "2026-11-11T10:00:00.000Z" }).where(eq(businesses.id, fresh));
+    await db.insert(outreachDrafts).values({ id: newId(), businessId: fresh, step: 0, style: "personal", toEmail: "f@fresh.example", subject: "S", body: BODY, claims: [], warnings: [], status: "sent", sentAt: "2026-11-12T09:00:00.000Z" });
 
     expect(await funnelForPeriod({ fromIso: null, toIso: null })).toMatchObject({ found: 2, researched: 2, qualified: 2, contacted: 1, replied: 0 });
     expect(await funnelForPeriod({ fromIso: "2026-11-01T00:00:00.000Z", toIso: "2026-11-30T23:59:59.999Z" })).toMatchObject({ found: 1, researched: 1, qualified: 1, contacted: 1 });
@@ -294,9 +320,9 @@ describe("outreach engine", () => {
     const { inboundEmails } = await import("@/db/schema");
     const old = await seed("Old Air", "o@old.example", { verdict: "qualified" });
     const fresh = await seed("Fresh Air", "f@fresh.example", { verdict: "qualified" });
-    await db.update(prospects).set({ stage: "contacted", updatedAt: "2026-10-01T10:00:00.000Z" }).where(eq(prospects.businessId, old)).run();
-    await db.update(prospects).set({ stage: "replied", updatedAt: "2026-11-15T10:00:00.000Z" }).where(eq(prospects.businessId, fresh)).run();
-    await db.insert(inboundEmails).values({ id: newId(), businessId: fresh, kind: "reply", fromEmail: "f@fresh.example", subject: "Re: idea", bodyText: "Sounds interesting", receivedAt: "2026-11-15T11:00:00.000Z", messageId: "<r1@fresh.example>" }).run();
+    await db.update(prospects).set({ stage: "contacted", updatedAt: "2026-10-01T10:00:00.000Z" }).where(eq(prospects.businessId, old));
+    await db.update(prospects).set({ stage: "replied", updatedAt: "2026-11-15T10:00:00.000Z" }).where(eq(prospects.businessId, fresh));
+    await db.insert(inboundEmails).values({ id: newId(), businessId: fresh, kind: "reply", fromEmail: "f@fresh.example", subject: "Re: idea", bodyText: "Sounds interesting", receivedAt: "2026-11-15T11:00:00.000Z", messageId: "<r1@fresh.example>" });
 
     // The whole board, then only what moved in November.
     const names = (b: Awaited<ReturnType<typeof pipelineBoard>>) => Object.values(b).flat().map((r) => r.business.name).sort();
@@ -305,7 +331,7 @@ describe("outreach engine", () => {
     expect(await boardTotals()).toEqual({ onBoard: 2, openReplies: { [fresh]: 1 } });
 
     // History: every kind of event, newest first, with the business each belongs to; narrowed by kind and by period.
-    await db.delete(activities).run();
+    await db.delete(activities);
     await logActivity(old, "system", "Investigated in 40s: 5 pages.");
     await logActivity(fresh, "email", "Outreach email sent to f@fresh.example.");
     await logActivity(fresh, "stage_change", "Stage changed to replied: they answered", { from: "contacted", to: "replied", automatic: true });
@@ -325,7 +351,7 @@ describe("outreach engine", () => {
     const { subjectIdeasFor, suggestSubjectsFor } = await import("@/lib/outreach/drafts");
     const id = await seed("Subject Air", "office@subject.example", { verdict: "qualified" });
     const draftId = newId();
-    await db.insert(outreachDrafts).values({ id: draftId, businessId: id, step: 0, style: "personal", toEmail: "office@subject.example", subject: "Booking your in-home estimates", body: BODY, claims: [], warnings: [], status: "ready" }).run();
+    await db.insert(outreachDrafts).values({ id: draftId, businessId: id, step: 0, style: "personal", toEmail: "office@subject.example", subject: "Booking your in-home estimates", body: BODY, claims: [], warnings: [], status: "ready" });
     const calls: { system: string; user: string }[] = [];
     callStructured.mockImplementation(async (call: { system: string; user: string }) => {
       calls.push(call);
@@ -342,7 +368,7 @@ describe("outreach engine", () => {
 
     // Picking one is an ordinary edit of the subject: the body stays, the fixed checks run again.
     expect(await saveDraftEdit(draftId, "Estimate visits, booked faster?", BODY)).toEqual({ ok: true });
-    const after = (await db.select().from(outreachDrafts).where(eq(outreachDrafts.id, draftId)).get())!;
+    const after = (await db.select().from(outreachDrafts).where(eq(outreachDrafts.id, draftId)).then(firstRow))!;
     expect(after).toMatchObject({ subject: "Estimate visits, booked faster?", body: BODY, status: "ready", editedByUser: true });
 
     // A second request is told what was already suggested, so it brings new ones.

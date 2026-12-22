@@ -1,12 +1,14 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { CANDIDATE_SORTS, getSearchCandidates, getSearchOverview, type CandidateSort } from "@/lib/queries";
-import { Badge, Callout, Card, EmptyState, Icon, PageHeader, StatusPill, fmtRelative, fmtDuration } from "@/components/ui";
+import { Callout, Card, EmptyState, Icon, PageHeader, StatusPill, fmtRelative, fmtDuration } from "@/components/ui";
 import { AutoRefresh } from "@/components/auto-refresh";
 import { ConfirmButton } from "@/components/confirm-button";
 import { getPlaybook } from "@/lib/industries";
 import { PROVIDER_LABEL } from "@/lib/discovery";
 import { describeFilters } from "@/lib/search-input";
+import { getSettings } from "@/lib/settings";
+import { sellerOf } from "@/lib/seller";
 import { countryName, regionName } from "@/lib/geo/world";
 import { getConfig } from "@/lib/config";
 import { investigateManyAction, rerunSearch, saveCandidatesAction } from "@/app/actions";
@@ -27,6 +29,9 @@ export default async function SearchDetail({ params, searchParams }: { params: P
   const pick = <T extends string>(v: string | undefined, allowed: T[]): T | undefined => (allowed.includes(v as T) ? (v as T) : undefined);
   const data = await getSearchCandidates(id, { q: t.q || undefined, source: sp.source || undefined, website: pick(sp.website, ["yes", "no"]), phone: pick(sp.phone, ["yes", "no"]), saved: pick(sp.saved, ["yes", "no"]), sort: t.sort as CandidateSort, dir: t.dir, page: t.page, pageSize: t.pageSize, from: fromIso, to: toIso });
   const st = search.stats;
+  // Which offer the search is for, said only when the operator has more than one.
+  const offerSettings = await getSettings();
+  const offerName = offerSettings.offers.length ? sellerOf(offerSettings, search.filters?.offerId).offerName : null;
   const cfg = getConfig();
   const discovering = search.status === "queued" || search.status === "running";
   const active = discovering || businessStats.processing > 0;
@@ -154,6 +159,7 @@ export default async function SearchDetail({ params, searchParams }: { params: P
                 </ul>
                 <div className="label mt-3 mb-1">Filters</div>
                 <ul className="text-xs text-ink-muted space-y-0.5">
+                  {offerName && <li>for the offer “{offerName}”</li>}
                   {describeFilters(search).map((f) => (
                     <li key={f}>{f}</li>
                   ))}

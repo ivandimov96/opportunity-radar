@@ -69,6 +69,9 @@ export const InvestigationSchema = z.object({
 });
 export type Investigation = z.infer<typeof InvestigationSchema>;
 
+/** The shapes the writer and the checker answer in, by version: recorded with every check. */
+export const OUTREACH_SCHEMA_VERSION = "email-2";
+
 export const OutreachSchema = z.object({
   subject: z.string(),
   body: z.string().describe("The full message body, plain text, no placeholders like [Name], no signature block beyond the sender's first name."),
@@ -87,7 +90,7 @@ export const EmailCheckSchema = z.object({
     .array(
       z.object({
         text: z.string().describe("The statement, copied from the email."),
-        verdict: z.enum(["supported", "hypothesis", "unsupported"]),
+        verdict: z.enum(["supported", "hypothesis", "unsupported", "overstated"]),
         evidence: z.array(z.string()).describe("Refs from the evidence pack that support it. Empty unless supported."),
         note: z.string().describe("Why, in a few words. Empty when supported."),
       }),

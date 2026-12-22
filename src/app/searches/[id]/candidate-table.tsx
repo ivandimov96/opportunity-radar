@@ -50,15 +50,6 @@ export interface CandidateRow {
   business: { id: string; status: string; verdict: string | null; priority: number | null; investigatedAt: string | null } | null;
 }
 
-function Meter({ value, title }: { value: number; title: string }) {
-  const tone = value >= 70 ? "bg-ok" : value >= 40 ? "bg-warn" : "bg-bad";
-  return (
-    <div className="h-1 w-full rounded-full bg-surface-3 overflow-hidden" title={title} role="img" aria-label={title}>
-      <div className={`h-full rounded-full ${tone}`} style={{ width: `${Math.max(0, Math.min(100, value))}%` }} />
-    </div>
-  );
-}
-
 function NameCell({ r }: { r: CandidateRow }) {
   return (
     <>

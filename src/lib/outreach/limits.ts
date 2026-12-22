@@ -5,7 +5,7 @@
  * is the classic reason mail lands in spam. The operator's number stays the ceiling.
  */
 import { and, inArray, isNotNull, sql } from "drizzle-orm";
-import { getDb } from "@/db/client";
+import { getDb, firstRow } from "@/db/client";
 import { outreachDrafts } from "@/db/schema";
 import type { AppSettings } from "@/lib/settings";
 import { businessIdsOf, workspaceId } from "@/lib/workspace";
@@ -31,10 +31,10 @@ export async function dailyCapInForce(settings: Pick<AppSettings, "dailySendCap"
   if (settings.sendMode === "manual") return { cap: settings.dailySendCap, warmingUp: false };
   const db = await getDb();
   const row = await db
-    .select({ first: sql<string | null>`min(${outreachDrafts.sentAt})` })
+    .select({ first: sql<string | null>`min(${outreachDrafts.sentAt})`.mapWith(outreachDrafts.sentAt) })
     .from(outreachDrafts)
     .where(and(inArray(outreachDrafts.businessId, businessIdsOf(db, await workspaceId())), inArray(outreachDrafts.status, ["sent", "bounced"]), isNotNull(outreachDrafts.sentAt)))
-    .get();
+    .then(firstRow);
   const ramp = warmUpCap(row?.first ? new Date(row.first) : null, now);
   return ramp < settings.dailySendCap ? { cap: ramp, warmingUp: true } : { cap: settings.dailySendCap, warmingUp: false };
 }

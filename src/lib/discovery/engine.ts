@@ -10,9 +10,10 @@
  * Nothing here knows how a provider fetches; providers never know about each
  * other, businesses, or the interface.
  */
+import { firstRow, batch } from "@/db/client";
 import { and, eq, inArray } from "drizzle-orm";
 import type { Db } from "@/db/client";
-import { businesses, businessSources, searchCandidates, searchResults, type SearchFilters, type SearchStats, searches } from "@/db/schema";
+import { businesses, businessSources, searchCandidates, searchResults, type SearchStats, searches } from "@/db/schema";
 import { getConfig } from "@/lib/config";
 import { newId, nowIso } from "@/lib/ids";
 import { ensureProspect } from "@/lib/pipeline/prospects";
@@ -243,20 +244,20 @@ export function completenessOf(m: { street: string | null; city: string | null; 
 export async function findExistingBusiness(db: Db, m: MergedCandidate): Promise<{ id: string; via: "provider_id" | "domain" | "phone" | "name_city" } | null> {
   const mine = eq(businesses.workspaceId, await workspaceId());
   for (const s of m.sources) {
-    const row = await db.select({ businessId: businessSources.businessId }).from(businessSources).innerJoin(businesses, eq(businesses.id, businessSources.businessId)).where(and(eq(businessSources.provider, s.provider), eq(businessSources.providerId, s.providerId), mine)).get();
+    const row = await db.select({ businessId: businessSources.businessId }).from(businessSources).innerJoin(businesses, eq(businesses.id, businessSources.businessId)).where(and(eq(businessSources.provider, s.provider), eq(businessSources.providerId, s.providerId), mine)).then(firstRow);
     if (row) return { id: row.businessId, via: "provider_id" };
   }
   if (m.websiteDomain) {
-    const row = await db.select({ id: businesses.id }).from(businesses).where(and(eq(businesses.websiteDomain, m.websiteDomain), mine)).get();
+    const row = await db.select({ id: businesses.id }).from(businesses).where(and(eq(businesses.websiteDomain, m.websiteDomain), mine)).then(firstRow);
     if (row) return { id: row.id, via: "domain" };
   }
   if (m.phone) {
-    const row = await db.select({ id: businesses.id }).from(businesses).where(and(eq(businesses.phone, m.phone), mine)).get();
+    const row = await db.select({ id: businesses.id }).from(businesses).where(and(eq(businesses.phone, m.phone), mine)).then(firstRow);
     if (row) return { id: row.id, via: "phone" };
   }
   const cityNorm = normalizeCity(m.city);
   if (m.nameNormalized && cityNorm) {
-    const rows = await db.select({ id: businesses.id, city: businesses.city }).from(businesses).where(and(eq(businesses.nameNormalized, m.nameNormalized), mine)).all();
+    const rows = await db.select({ id: businesses.id, city: businesses.city }).from(businesses).where(and(eq(businesses.nameNormalized, m.nameNormalized), mine));
     const hit = rows.find((r) => normalizeCity(r.city) === cityNorm);
     if (hit) return { id: hit.id, via: "name_city" };
   }
@@ -424,7 +425,7 @@ export async function runDiscovery(db: Db, search: SearchRow, opts: RunOptions =
 
   // ---- 5. Store candidates (every source kept), replacing the previous run's.
   const listed = ranked.slice(0, search.maxResults);
-  await db.delete(searchCandidates).where(eq(searchCandidates.searchId, search.id)).run();
+  await db.delete(searchCandidates).where(eq(searchCandidates.searchId, search.id));
   const ids = listed.map(() => newId());
   const indexOf = new Map(listed.map((r, i) => [r.m, i]));
   const ts = nowIso();
@@ -466,7 +467,7 @@ export async function runDiscovery(db: Db, search: SearchRow, opts: RunOptions =
     };
   });
   const CHUNK = 100;
-  for (let i = 0; i < rows.length; i += CHUNK) await db.batch(rows.slice(i, i + CHUNK).map((r) => db.insert(searchCandidates).values(r)) as unknown as Parameters<typeof db.batch>[0]);
+  for (let i = 0; i < rows.length; i += CHUNK) await batch((db) => rows.slice(i, i + CHUNK).map((r) => db.insert(searchCandidates).values(r)));
   const alreadySaved = rows.filter((r) => r.businessId).length;
   if (alreadySaved) note(`${alreadySaved} listed business(es) already in the database (matched by source id, domain, phone or name + city)`);
   stats.total = rows.length;
@@ -501,7 +502,7 @@ export async function saveCandidates(db: Db, search: SearchRow, ids?: string[], 
   const filters = filtersOf(search);
   const cfg = getConfig();
   const out: SaveOutcome = { created: 0, merged: 0, investigable: [] };
-  const rows = ids ? await db.select().from(searchCandidates).where(and(eq(searchCandidates.searchId, search.id), inArray(searchCandidates.id, ids))).all() : await db.select().from(searchCandidates).where(eq(searchCandidates.searchId, search.id)).all();
+  const rows = ids ? await db.select().from(searchCandidates).where(and(eq(searchCandidates.searchId, search.id), inArray(searchCandidates.id, ids))) : await db.select().from(searchCandidates).where(eq(searchCandidates.searchId, search.id));
   rows.sort((a, b) => a.rank - b.rank);
   const preparedById = new Map<string, MergedCandidate>();
   if (prepared) prepared.candidateIds.forEach((id, i) => preparedById.set(id, prepared.listed[i].m));
@@ -533,16 +534,16 @@ export async function saveCandidates(db: Db, search: SearchRow, ids?: string[], 
     // Merged values (filled from every source) win over the primary record's own gaps.
     const full: BusinessCandidate = { ...candidate, website: r.website ?? candidate.website, phone: r.phone ?? candidate.phone, email: r.email ?? candidate.email, street: r.street ?? candidate.street, city: r.city ?? candidate.city, region: r.region ?? candidate.region, postalCode: r.postalCode ?? candidate.postalCode, country: r.country ?? candidate.country, lat: r.lat ?? candidate.lat, lng: r.lon ?? candidate.lng, category: r.category ?? candidate.category, brand: r.brand ?? candidate.brand, operatingStatus: r.operatingStatus ?? candidate.operatingStatus };
     const extraSources = sources.slice(1).map((s) => ({ provider: s.provider as DiscoveryProviderKey, providerId: s.providerId, sourceUrl: s.sourceUrl, attribution: s.attribution, raw: m?.sources.find((x) => x.provider === s.provider && x.providerId === s.providerId)?.raw ?? null }));
-    const outcome = await upsertCandidate(db, full, { industry: search.industry, searchId: search.id, leadReasons: r.leadReasons ?? undefined, extraSources });
+    const outcome = await upsertCandidate(db, full, { industry: search.industry, searchId: search.id, offerId: search.filters?.offerId ?? null, offerVersionId: search.offerVersionId ?? null, researchFocus: search.filters?.lookFor ?? null, leadReasons: r.leadReasons ?? undefined, extraSources });
     if (outcome.wasNew) out.created++;
     else out.merged++;
-    await db.insert(searchResults).values({ searchId: search.id, businessId: outcome.businessId, rank: r.rank, wasNew: outcome.wasNew }).onConflictDoNothing().run();
+    await db.insert(searchResults).values({ searchId: search.id, businessId: outcome.businessId, rank: r.rank, wasNew: outcome.wasNew }).onConflictDoNothing();
     await ensureProspect(outcome.businessId);
-    await db.update(searchCandidates).set({ businessId: outcome.businessId, savedVia: outcome.wasNew ? "new" : (outcome.matchedBy ?? "existing") }).where(eq(searchCandidates.id, r.id)).run();
-    const biz = await db.select().from(businesses).where(eq(businesses.id, outcome.businessId)).get();
+    await db.update(searchCandidates).set({ businessId: outcome.businessId, savedVia: outcome.wasNew ? "new" : (outcome.matchedBy ?? "existing") }).where(eq(searchCandidates.id, r.id));
+    const biz = await db.select().from(businesses).where(eq(businesses.id, outcome.businessId)).then(firstRow);
     if (biz) {
       const stored = leadScore(biz, { brand: biz.brand, reviewCount: biz.reviewCount, rating: biz.rating });
-      if (biz.leadScore !== stored.score || biz.kind !== stored.kind) await db.update(businesses).set({ leadScore: stored.score, kind: stored.kind, leadReasons: stored.reasons }).where(eq(businesses.id, biz.id)).run();
+      if (biz.leadScore !== stored.score || biz.kind !== stored.kind) await db.update(businesses).set({ leadScore: stored.score, kind: stored.kind, leadReasons: stored.reasons }).where(eq(businesses.id, biz.id));
       if (search.autoInvestigate && stored.kind !== "chain" && stored.score >= filters.minLeadScore && ["new", "no_website", "failed"].includes(biz.status) && (biz.website || cfg.RESEARCH_FIND_WEBSITE)) out.investigable.push({ id: biz.id, leadScore: stored.score });
     }
   }

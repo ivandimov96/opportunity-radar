@@ -1,3 +1,4 @@
+import "@/lib/request-workspace";
 import type { Metadata, Viewport } from "next";
 import "./globals.css";
 import { Inter, Manrope } from "next/font/google";
@@ -64,7 +65,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
         </Suspense>
         {/* Filtering, searching and saving leave you where you were on the page. */}
         <KeepScroll />
-        <AppShell user={{ name: user.name, email: user.email }} counts={nav?.counts} setup={nav?.setup} serverless={cfg.serverless && !cfg.TURSO_DATABASE_URL} development={cfg.appEnv === "development"}>
+        <AppShell user={{ name: user.name, email: user.email }} counts={nav?.counts} setup={nav?.setup} serverless={cfg.ephemeral} development={cfg.appEnv === "development"}>
           {children}
         </AppShell>
       </body>

@@ -12,7 +12,7 @@
  * They are written all the same and wait under Outreach as "needs review".
  */
 import { and, eq, inArray } from "drizzle-orm";
-import { getDb } from "@/db/client";
+import { getDb, batch } from "@/db/client";
 import { inboundEmails, outreachDrafts, type DraftIssue, type DraftValidation } from "@/db/schema";
 import type { ReplyCategory } from "@/lib/ai/schemas";
 import { newId, nowIso } from "@/lib/ids";
@@ -65,7 +65,7 @@ export async function draftAnswer(inbound: Inbound, category: ReplyCategory, sug
   // What the operator set for this kind of reply. "none": they answer these themselves, nothing is written.
   const rule = replyRulesOf(settings)[category as ReplyKind];
   if (!rule || rule.action === "none") return null;
-  const thread = await db.select().from(outreachDrafts).where(and(eq(outreachDrafts.businessId, inbound.businessId), inArray(outreachDrafts.status, ["sent", "bounced"]))).orderBy(outreachDrafts.sentAt).all();
+  const thread = await db.select().from(outreachDrafts).where(and(eq(outreachDrafts.businessId, inbound.businessId), inArray(outreachDrafts.status, ["sent", "bounced"]))).orderBy(outreachDrafts.sentAt);
   const first = thread.find((d) => d.step === STEP.first) ?? thread[0];
   if (!first) return null;
   const answersSent = thread.filter((d) => d.step === STEP.answer).length;
@@ -78,10 +78,11 @@ export async function draftAnswer(inbound: Inbound, category: ReplyCategory, sug
   const status = validation.passed && !issues.some((i) => i.code === "needs_you") ? "ready" : "needs_review";
   const campaign = await openCampaign();
   const id = newId();
-  await db.batch([
+  const toEmail = inbound.fromEmail.toLowerCase();
+  await batch((db) => [
     // A newer reply makes an unsent answer to an older one stale.
     db.update(outreachDrafts).set({ status: "archived", updatedAt: nowIso() }).where(and(eq(outreachDrafts.businessId, inbound.businessId), eq(outreachDrafts.step, STEP.answer), inArray(outreachDrafts.status, REVIEW_STATUSES))),
-    db.insert(outreachDrafts).values({ id, businessId: inbound.businessId, opportunityId: first.opportunityId, campaignId: campaign.id, step: STEP.answer, style: "personal", channel: "email", toEmail: inbound.fromEmail.toLowerCase(), subject: first.subject, body, claims: [], warnings: issues.map((i) => i.message), validation, status, model, costUsd: 0, promptVersion: ANSWER_PROMPT_VERSION, inReplyTo: inbound.messageId, inboundId: inbound.id }),
+    db.insert(outreachDrafts).values({ id, businessId: inbound.businessId, opportunityId: first.opportunityId, campaignId: campaign.id, step: STEP.answer, style: "personal", channel: "email", toEmail, subject: first.subject, body, claims: [], warnings: issues.map((i) => i.message), validation, status, model, costUsd: 0, promptVersion: ANSWER_PROMPT_VERSION, inReplyTo: inbound.messageId, inboundId: inbound.id }),
   ]);
   await logActivity(inbound.businessId, "system", `An answer to ${inbound.fromName || inbound.fromEmail} was written: ${status === "ready" ? "ready under Outreach" : `it waits for you (${issues.filter((i) => i.severity === "block" || i.code === "needs_you").map((i) => i.message).join(" ")})`}`, { draftId: id, inboundId: inbound.id });
   return id;
@@ -90,5 +91,5 @@ export async function draftAnswer(inbound: Inbound, category: ReplyCategory, sug
 /** Takes back the unsent answers to a reply (it turned out to be a "no" or an opt-out). */
 export async function withdrawAnswers(inboundId: string): Promise<void> {
   const db = await getDb();
-  await db.update(outreachDrafts).set({ status: "archived", updatedAt: nowIso() }).where(and(eq(outreachDrafts.inboundId, inboundId), eq(outreachDrafts.step, STEP.answer), inArray(outreachDrafts.status, REVIEW_STATUSES))).run();
+  await db.update(outreachDrafts).set({ status: "archived", updatedAt: nowIso() }).where(and(eq(outreachDrafts.inboundId, inboundId), eq(outreachDrafts.step, STEP.answer), inArray(outreachDrafts.status, REVIEW_STATUSES)));
 }

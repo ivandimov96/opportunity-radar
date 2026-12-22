@@ -5,7 +5,7 @@
  * allows, not on the do-not-contact list, and never the same address twice.
  */
 import { and, eq, inArray, ne } from "drizzle-orm";
-import { getDb } from "@/db/client";
+import { getDb, firstRow } from "@/db/client";
 import { businesses, outreachDrafts, pages } from "@/db/schema";
 import { emailSyntaxOk, normalizeAddress } from "@/lib/email/address";
 import { suppressionFor } from "@/lib/email/suppression";
@@ -37,7 +37,7 @@ export async function contactBlockers(biz: ContactBusiness, settings: Pick<AppSe
     // "Never the same address twice" is a promise inside one workspace: what another workspace sent is not ours to know or to count.
     .where(and(eq(businesses.workspaceId, await workspaceId()), eq(outreachDrafts.toEmail, email), ne(outreachDrafts.businessId, biz.id), inArray(outreachDrafts.status, OUTBOUND_COMMITTED)))
     .limit(1)
-    .get();
+    .then(firstRow);
   if (other) reasons.push(`${email} was already emailed for ${other.name}.`);
   return reasons;
 }
@@ -75,7 +75,7 @@ export async function automaticSendHold(biz: Pick<typeof businesses.$inferSelect
   if ((biz.country ?? "").toUpperCase() !== "GB") return null;
   if (UK_COMPANY_RE.test(biz.name)) return null;
   const db = await getDb();
-  const rows = await db.select({ text: pages.text }).from(pages).where(eq(pages.businessId, biz.id)).all();
+  const rows = await db.select({ text: pages.text }).from(pages).where(eq(pages.businessId, biz.id));
   if (rows.some((r) => UK_COMPANY_RE.test(r.text ?? ""))) return null;
   return "Nothing on their website shows this is a company (Ltd, LLP, a company number). A UK sole trader may only be emailed with their agreement: check before you send.";
 }

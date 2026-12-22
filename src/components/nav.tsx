@@ -145,7 +145,7 @@ export function AppShell({ user, counts, setup = [], serverless = false, develop
       <main className="flex-1 min-w-0">
         {serverless && (
           <div className="bg-warn-soft text-warn text-xs px-4 py-2 text-center border-b border-warn/20">
-            <strong>Preview deployment without persistent storage.</strong> Each server instance keeps its own temporary database, so changes may not survive the next request. Connect a Turso database to keep data.{" "}
+            <strong>This deployment has no database of its own.</strong> Nothing can be kept or sent until it is given one.{" "}
             <Link href="/settings" className="underline">
               Details
             </Link>

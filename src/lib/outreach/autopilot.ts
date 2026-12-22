@@ -10,18 +10,21 @@
  * last recipient check stay where they are for every email.
  */
 import { and, eq, gte, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
-import { getDb } from "@/db/client";
+import { getDb, firstRow } from "@/db/client";
 import { businesses, inboundEmails, outreachDrafts } from "@/db/schema";
 import { mailboxFor } from "@/lib/mail";
-import { getSettings, replyRulesOf, type AppSettings, type ReplyKind, type SendMode } from "@/lib/settings";
+import { getSettings, replyRulesOf, zoneOf, type AppSettings, type ReplyKind, type SendMode } from "@/lib/settings";
+import { zonedParts } from "@/lib/zoned";
 import { businessIdsOf, workspaceId } from "@/lib/workspace";
 import { autopilotPause, autopilotResumedAt, pauseAutopilot, type AutopilotPause } from "./autopilot-state";
 import { openCampaign } from "./campaigns";
 import { approveDraft } from "./drafts";
-import { automaticSendHold } from "./eligibility";
 import { dailyCapInForce, type DailyCap } from "./limits";
 import { sendCampaign } from "./send";
 import { STEP } from "./steps";
+import { automaticAuthorization } from "./authorization";
+import { decideSend } from "./decision";
+import { automaticAllowedFrom, deploymentSwitches, mailboxClassOf } from "./policy";
 
 /** Emails the operator must have approved and sent themselves before the app may send on its own. */
 export const TRUST_MIN_MANUAL = 20;
@@ -61,12 +64,11 @@ export async function sendingHealth(now = new Date()): Promise<SendingHealth> {
     .from(outreachDrafts)
     .where(and(inArray(outreachDrafts.businessId, mine), inArray(outreachDrafts.status, ["sent", "bounced"]), ne(outreachDrafts.step, STEP.answer), gte(outreachDrafts.sentAt, since)))
     .orderBy(sql`${outreachDrafts.sentAt} desc`)
-    .limit(HEALTH_SAMPLE)
-    .all();
-  const optOuts = Number((await db.select({ n: sql<number>`count(*)` }).from(inboundEmails).where(and(inArray(inboundEmails.businessId, mine), eq(inboundEmails.classification, "unsubscribe"), gte(inboundEmails.receivedAt, since))).get())?.n ?? 0);
+    .limit(HEALTH_SAMPLE);
+  const optOuts = Number((await db.select({ n: sql<number>`count(*)` }).from(inboundEmails).where(and(inArray(inboundEmails.businessId, mine), eq(inboundEmails.classification, "unsubscribe"), gte(inboundEmails.receivedAt, since))).then(firstRow))?.n ?? 0);
   const dayAgo = new Date(now.getTime() - 86_400_000).toISOString();
   const failedSince = resumed && resumed > dayAgo ? resumed : dayAgo;
-  const failedToday = Number((await db.select({ n: sql<number>`count(*)` }).from(outreachDrafts).where(and(inArray(outreachDrafts.businessId, mine), eq(outreachDrafts.status, "failed"), gte(outreachDrafts.updatedAt, failedSince))).get())?.n ?? 0);
+  const failedToday = Number((await db.select({ n: sql<number>`count(*)` }).from(outreachDrafts).where(and(inArray(outreachDrafts.businessId, mine), eq(outreachDrafts.status, "failed"), gte(outreachDrafts.updatedAt, failedSince))).then(firstRow))?.n ?? 0);
   const numbers = { sent: latest.length, bounced: latest.filter((d) => d.status === "bounced").length, optOuts, failedToday };
   return { ...numbers, problem: judgeHealth(numbers) };
 }
@@ -78,7 +80,7 @@ export async function sentByHand(): Promise<number> {
     .select({ n: sql<number>`count(*)` })
     .from(outreachDrafts)
     .where(and(inArray(outreachDrafts.businessId, businessIdsOf(db, await workspaceId())), inArray(outreachDrafts.status, ["sent", "bounced"]), or(isNull(outreachDrafts.approvedBy), ne(outreachDrafts.approvedBy, "autopilot"))))
-    .get();
+    .then(firstRow);
   return Number(row?.n ?? 0);
 }
 
@@ -96,12 +98,22 @@ export interface AutopilotStatus {
 /** Everything the pages show about the autopilot, and the one decision the scheduler asks: may it send now? */
 export async function autopilotStatus(settings?: AppSettings, now = new Date()): Promise<AutopilotStatus> {
   const s = settings ?? (await getSettings());
-  const [paused, byHand, cap, box] = await Promise.all([autopilotPause(), sentByHand(), dailyCapInForce(s, now), mailboxFor()]);
+  const [paused, byHand, cap, box, authorization] = await Promise.all([autopilotPause(), sentByHand(), dailyCapInForce(s, now), mailboxFor(), automaticAuthorization(now)]);
+  const switches = deploymentSwitches();
+  const kind = mailboxClassOf(box.provider);
   const waitingFor =
     s.sendMode === "manual"
       ? null
-      : !box.enabled
+      : !switches.sending
+        ? "Sending is switched off for this deployment."
+        : !switches.automatic
+          ? "Sending on its own is not switched on for this deployment. Until it is, you send each batch yourself."
+          : !box.enabled
         ? (box.reason ?? "No mailbox is connected.")
+        : !automaticAllowedFrom(kind)
+          ? `Emails are not sent on their own from a ${kind === "gmail" ? "Gmail" : kind === "microsoft" ? "Microsoft" : "personal"} mailbox. You can still send each batch yourself.`
+        : !authorization.ok
+          ? authorization.reason
         : paused
           ? paused.reason
           : byHand < TRUST_MIN_MANUAL
@@ -139,7 +151,8 @@ export async function runAutopilot(now = new Date()): Promise<AutopilotRun> {
     return { ...out, paused: health.problem };
   }
   // "Weekdays only": the weekend is left alone. What is ready waits, with its waiting time long over, for Monday.
-  if (settings.autoSendWeekdaysOnly && (now.getDay() === 0 || now.getDay() === 6)) return out;
+  const weekday = zonedParts(now, zoneOf(settings)).weekday;
+  if (settings.autoSendWeekdaysOnly && (weekday === 0 || weekday === 6)) return out;
   const db = await getDb();
   const campaign = await openCampaign();
   const mine = businessIdsOf(db, await workspaceId());
@@ -150,24 +163,25 @@ export async function runAutopilot(now = new Date()): Promise<AutopilotRun> {
     .from(outreachDrafts)
     .innerJoin(businesses, eq(businesses.id, outreachDrafts.businessId))
     .where(and(eq(outreachDrafts.campaignId, campaign.id), inArray(outreachDrafts.businessId, mine), eq(outreachDrafts.status, "ready"), lte(outreachDrafts.updatedAt, cutoff)))
-    .orderBy(outreachDrafts.createdAt)
-    .all();
+    .orderBy(outreachDrafts.createdAt);
   for (const d of ripe) {
     if (d.step === STEP.answer) {
       // An answer goes out on its own only for a kind of reply the operator set to "send" (asked again now: they may have changed it).
-      const reply = d.inboundId ? await db.select({ kind: inboundEmails.classification }).from(inboundEmails).where(eq(inboundEmails.id, d.inboundId)).get() : null;
+      const reply = d.inboundId ? await db.select({ kind: inboundEmails.classification }).from(inboundEmails).where(eq(inboundEmails.id, d.inboundId)).then(firstRow) : null;
       if (replyRulesOf(settings)[reply?.kind as ReplyKind]?.action !== "send") continue;
     }
     // The operator's own narrowing: which kind of email, and how good a lead. What is left out waits for them.
     if (d.step === STEP.first && !settings.autoSendFirst) continue;
     if (d.step !== STEP.first && d.step !== STEP.answer && !settings.autoSendFollowUps) continue;
     if (d.step !== STEP.answer && settings.autoSendMinScore > 0 && (d.business.priority ?? d.business.leadScore ?? 0) < settings.autoSendMinScore) continue;
-    // An answer goes to someone who wrote to us; every other email needs a recipient the rules let us write to unasked.
-    if (d.step !== STEP.answer && (await automaticSendHold(d.business))) continue;
+    // The one decision every send goes through (decision.ts), asked as the product itself: the deployment's
+    // switch, the owner's go-ahead, the kind of mailbox, the recipient, the country's rules, the checks, the evidence.
+    const full = await db.select().from(outreachDrafts).where(eq(outreachDrafts.id, d.id)).then(firstRow);
+    if (!full || (await decideSend({ draft: full, business: d.business, automatic: true, settings, now })).outcome !== "allowed") continue;
     if ((await approveDraft(d.id, "autopilot")).ok) out.approved++;
   }
   // Emails the operator approved themselves go out with the same round: under the autopilot, approving is sending.
-  const waiting = await db.select({ id: outreachDrafts.id }).from(outreachDrafts).where(and(eq(outreachDrafts.campaignId, campaign.id), inArray(outreachDrafts.businessId, mine), eq(outreachDrafts.status, "approved"))).limit(1).get();
+  const waiting = await db.select({ id: outreachDrafts.id }).from(outreachDrafts).where(and(eq(outreachDrafts.campaignId, campaign.id), inArray(outreachDrafts.businessId, mine), eq(outreachDrafts.status, "approved"))).limit(1).then(firstRow);
   if (!waiting) return out;
   const res = await sendCampaign(campaign.id, now);
   out.queued = res.ok ? res.queued : 0;

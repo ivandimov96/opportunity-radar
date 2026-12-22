@@ -59,6 +59,9 @@ describe("the seller: what the research and the writer are told about the operat
     expect(cleaner).toMatchObject({ isDefault: false, buildsSoftware: false, firstStep: "details" });
     const text = sellerForResearch(cleaner);
     for (const part of ["Daily office cleaning for clinics", "A spotless practice every morning", "dentists, vets", "hospitals", "small teams (2 to 10 people); medium companies (11 to 50 people)", "Several treatment rooms.", "Clean 14 practices in Leeds."]) expect(text).toContain(part);
+    // Customers they already have are examples for the research, and only when given.
+    expect(text).not.toContain("Customers the seller already has");
+    expect(sellerForResearch(sellerOf({ ...DEFAULT_SETTINGS, offer: "Bookkeeping for trades.", exampleCustomers: "Two family-run garages." }))).toContain("Customers the seller already has, as the seller describes them (examples of what a good fit looks like; never name them and never treat them as facts about this business): Two family-run garages.");
     // What the profile leaves empty is not said.
     expect(sellerForResearch(sellerOf({ ...DEFAULT_SETTINGS, offer: "Bookkeeping for trades." }))).toBe("- What the seller offers: Bookkeeping for trades.");
     // A seller of software keeps the catalogue of software ideas; the chosen ask wins over the default.
@@ -89,8 +92,8 @@ describe("the seller: what the research and the writer are told about the operat
     expect(first).toContain("What the sender offers, in the sender's own words: Daily office cleaning for clinics.");
     expect(first).toContain("What the sender's customers get out of it: A spotless practice every morning.");
     expect(first).toContain("What to ask for (the one question that ends this email): whether you may send them a rough idea of what it would cost");
-    // A first email stays short: the result the sender can back up is kept for the follow-up.
-    expect(first).not.toContain("Clean 14 practices");
+    // A result the sender can back up may be used once, in the first email too (outreach-15); it is marked optional there.
+    expect(first).toContain("A result the sender can back up (optional: use at most one, in the sender's terms, adding nothing): Clean 14 practices in Leeds.");
     const followUp = buildOutreachInput({ ...base, sender, step: 1, firstEmail: { subject: "S", body: "Hi Idea Air team,\n\nBody." } });
     expect(followUp).toContain("A result the sender can back up (use at most one, in the sender's terms, adding nothing): Clean 14 practices in Leeds.");
     expect(followUp).toContain("What the first email asked for: whether you may send them a rough idea");

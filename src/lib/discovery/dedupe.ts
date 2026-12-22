@@ -1,3 +1,4 @@
+import { firstRow } from "@/db/client";
 import { and, eq } from "drizzle-orm";
 import type { Db } from "@/db/client";
 import { businesses, businessSources } from "@/db/schema";
@@ -22,7 +23,7 @@ export type UpsertOutcome = { businessId: string; wasNew: boolean; matchedBy?: "
 export async function upsertCandidate(
   db: Db,
   c: BusinessCandidate,
-  ctx: { industry: string; searchId?: string | null; fixedId?: string; leadReasons?: string[]; extraSources?: { provider: BusinessCandidate["provider"]; providerId: string; sourceUrl: string | null; attribution: string; raw: Record<string, unknown> | null }[] },
+  ctx: { industry: string; searchId?: string | null; /** The offer and the research focus of the search that found it: kept on a new business only. */ offerId?: string | null; offerVersionId?: string | null; researchFocus?: string | null; fixedId?: string; leadReasons?: string[]; extraSources?: { provider: BusinessCandidate["provider"]; providerId: string; sourceUrl: string | null; attribution: string; raw: Record<string, unknown> | null }[] },
 ): Promise<UpsertOutcome> {
   const website = normalizeWebsite(c.website);
   const domain = websiteDomain(website);
@@ -42,20 +43,24 @@ export async function upsertCandidate(
     .from(businessSources)
     .innerJoin(businesses, eq(businesses.id, businessSources.businessId))
     .where(and(eq(businessSources.provider, c.provider), eq(businessSources.providerId, c.providerId), mine))
-    .get();
+    .then(firstRow);
   if (bySource) {
     existingId = bySource.businessId;
     matchedBy = "provider_id";
   }
+  // A shared website or phone number alone does not make two listings one business: a company with several
+  // branches has one website and often one number. They are the same business only when nothing says they
+  // are in different towns. A branch elsewhere stays a business of its own.
+  const sameTown = (rows: { id: string; city: string | null }[]) => rows.find((r) => normalizeCity(r.city) === cityNorm) ?? (cityNorm ? rows.find((r) => !normalizeCity(r.city)) : rows[0]);
   if (!existingId && domain) {
-    const row = await db.select({ id: businesses.id }).from(businesses).where(and(eq(businesses.websiteDomain, domain), mine)).get();
+    const row = sameTown(await db.select({ id: businesses.id, city: businesses.city }).from(businesses).where(and(eq(businesses.websiteDomain, domain), mine)).orderBy(businesses.createdAt));
     if (row) {
       existingId = row.id;
       matchedBy = "domain";
     }
   }
   if (!existingId && phone) {
-    const row = await db.select({ id: businesses.id }).from(businesses).where(and(eq(businesses.phone, phone), mine)).get();
+    const row = sameTown(await db.select({ id: businesses.id, city: businesses.city }).from(businesses).where(and(eq(businesses.phone, phone), mine)).orderBy(businesses.createdAt));
     if (row) {
       existingId = row.id;
       matchedBy = "phone";
@@ -65,8 +70,7 @@ export async function upsertCandidate(
     const rows = await db
       .select({ id: businesses.id, city: businesses.city })
       .from(businesses)
-      .where(and(eq(businesses.nameNormalized, nameNormalized), mine))
-      .all();
+      .where(and(eq(businesses.nameNormalized, nameNormalized), mine));
     const hit = rows.find((r) => normalizeCity(r.city) === cityNorm);
     if (hit) {
       existingId = hit.id;
@@ -81,7 +85,7 @@ export async function upsertCandidate(
 
   const ts = nowIso();
   if (existingId) {
-    const cur = (await db.select().from(businesses).where(eq(businesses.id, existingId)).get())!;
+    const cur = (await db.select().from(businesses).where(eq(businesses.id, existingId)).then(firstRow))!;
     await db.update(businesses)
       .set({
         website: cur.website ?? website,
@@ -104,8 +108,7 @@ export async function upsertCandidate(
         leadReasons: ctx.leadReasons ?? cur.leadReasons,
         updatedAt: ts,
       })
-      .where(eq(businesses.id, existingId))
-      .run();
+      .where(eq(businesses.id, existingId));
     if (matchedBy !== "provider_id") {
       await db.insert(businessSources)
         .values({
@@ -118,8 +121,7 @@ export async function upsertCandidate(
           searchId: ctx.searchId ?? null,
           raw: c.raw ?? null,
         })
-        .onConflictDoNothing()
-        .run();
+        .onConflictDoNothing();
     }
     await addSources(db, existingId, ctx);
     return { businessId: existingId, wasNew: false, matchedBy };
@@ -131,6 +133,9 @@ export async function upsertCandidate(
     .values({
       id,
       workspaceId: ws,
+      offerId: ctx.offerId ?? null,
+      offerVersionId: ctx.offerVersionId ?? null,
+      researchFocus: ctx.researchFocus?.trim() || null,
       leadScore: lead.score,
       kind: lead.kind,
       websiteSource: website ? c.provider : null,
@@ -161,8 +166,7 @@ export async function upsertCandidate(
       statusMessage: website ? null : "No website on record",
       createdAt: ts,
       updatedAt: ts,
-    })
-    .run();
+    });
   await db.insert(businessSources)
     .values({
       id: newId(), workspaceId: ws,
@@ -177,8 +181,7 @@ export async function upsertCandidate(
     // The unique index on (provider, provider id) still spans all workspaces. When another workspace already
     // holds this listing, this copy is saved without its source row instead of failing half-way; it is then
     // recognised again by website, phone or name and city. Goes away when the index is made per workspace.
-    .onConflictDoNothing()
-    .run();
+    .onConflictDoNothing();
   await addSources(db, id, ctx);
   return { businessId: id, wasNew: true };
 }
@@ -187,6 +190,6 @@ export async function upsertCandidate(
 async function addSources(db: Db, businessId: string, ctx: { searchId?: string | null; extraSources?: { provider: BusinessCandidate["provider"]; providerId: string; sourceUrl: string | null; attribution: string; raw: Record<string, unknown> | null }[] }) {
   const ws = await workspaceId();
   for (const s of ctx.extraSources ?? []) {
-    await db.insert(businessSources).values({ id: newId(), workspaceId: ws, businessId, provider: s.provider, providerId: s.providerId, sourceUrl: s.sourceUrl, attribution: s.attribution, searchId: ctx.searchId ?? null, raw: s.raw }).onConflictDoNothing().run();
+    await db.insert(businessSources).values({ id: newId(), workspaceId: ws, businessId, provider: s.provider, providerId: s.providerId, sourceUrl: s.sourceUrl, attribution: s.attribution, searchId: ctx.searchId ?? null, raw: s.raw }).onConflictDoNothing();
   }
 }

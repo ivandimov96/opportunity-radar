@@ -11,3 +11,7 @@ coverage
 test-results
 playwright-report
 *.log
+# The local PostgreSQL cluster is never part of a deployment.
+data/pg
+data/private
+dist

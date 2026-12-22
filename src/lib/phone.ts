@@ -16,7 +16,6 @@ const CALLING_CODES: Record<string, string> = {
   BR: "55", AR: "54", CL: "56", CO: "57", ZA: "27", IN: "91", SG: "65", AE: "971", IL: "972", JP: "81", KR: "82",
 };
 
-const NANP = new Set(["US", "CA"]);
 
 function groupDigits(d: string): string {
   // Split from the right into groups of 3, keeping a 4-digit head when the count is 4 or 7 etc.

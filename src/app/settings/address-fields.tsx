@@ -6,7 +6,7 @@
  * every email is shown as it will read.
  */
 import { useRef, useState } from "react";
-import { formatAddress, postalCodeRule, usesPostalCode } from "@/lib/address";
+import { postalCodeRule, usesPostalCode } from "@/lib/address";
 
 interface Town {
   name: string;
@@ -38,9 +38,9 @@ export function AddressFields({ initial, countries, onFile }: { initial: Address
   };
   const rule = postalCodeRule(a.country);
   const postal = !a.country || usesPostalCode(a.country);
-  const countryName = countries.find((c) => c.code === a.country)?.name ?? "";
   // Required while there is no address at all; an older one on file stays valid until these are filled in.
   const required = !onFile || Boolean(a.street || a.city || a.postalCode || a.country);
+  const countryName = countries.find((c) => c.code === a.country)?.name ?? "";
   const complete = Boolean(a.country && a.street.trim().length >= 4 && a.city.trim().length >= 2 && (!postal || a.postalCode.trim()));
   const label = "block text-sm font-medium text-ink";
 
@@ -127,19 +127,11 @@ export function AddressFields({ initial, countries, onFile }: { initial: Address
             )}
           </div>
         </div>
-        <p className="text-xs text-ink-muted mt-3 leading-relaxed">
-          {complete ? (
-            <>
-              Under your name in every email: <span className="text-ink font-medium">{formatAddress({ street: a.street.trim(), postalCode: a.postalCode.trim().toUpperCase(), city: a.city.trim(), country: a.country }, countryName)}</span>
-            </>
-          ) : onFile && !required ? (
-            <>
-              On file: <span className="text-ink font-medium">{onFile}</span>. Fill in the parts above to replace it.
-            </>
-          ) : (
-            "It appears under your name in every email. Business email must carry a real postal address in many countries."
-          )}
-        </p>
+        {!complete && onFile && !required && (
+          <p className="text-xs text-ink-muted mt-3 leading-relaxed">
+            On file: <span className="text-ink font-medium">{onFile}</span>. Fill in the parts above to replace it.
+          </p>
+        )}
       </div>
     </fieldset>
   );

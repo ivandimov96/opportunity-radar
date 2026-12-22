@@ -1,7 +1,6 @@
 import Link from "next/link";
-import { PROVIDER_LABEL } from "@/lib/discovery";
 import { listSearches } from "@/lib/queries";
-import { Badge, Card, Flash, Icon, PageHeader, StatusPill, fmtRelative } from "@/components/ui";
+import { Card, Flash, Icon, PageHeader, StatusPill, fmtRelative } from "@/components/ui";
 import { FilterBar, Pagination, SortHeader, TableEmpty } from "@/components/table";
 import { dateBounds, parseTableParams } from "@/lib/table";
 import { getPlaybook } from "@/lib/industries";

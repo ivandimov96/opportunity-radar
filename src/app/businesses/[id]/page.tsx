@@ -1,26 +1,27 @@
+import { sellerOf } from "@/lib/seller";
+import { getSettings } from "@/lib/settings";
 import { DUE_CHOICES, dueTag } from "@/lib/due";
 import { stepLabel } from "@/lib/outreach/steps";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { businessActivities, getBusinessDetail } from "@/lib/queries";
 import { getConfig } from "@/lib/config";
-import { Badge, Callout, Card, EmptyState, Flash, Icon, PageHeader, ScoreRing, StatusPill, Tabs, fmtDate, fmtDuration, fmtRelative, type Tone } from "@/components/ui";
+import { Badge, Callout, Card, EmptyState, Flash, Icon, ScoreRing, StatusPill, fmtDate, fmtRelative, type Tone } from "@/components/ui";
 import { AutoRefresh } from "@/components/auto-refresh";
 import { formatPhone } from "@/lib/phone";
 import { ConfirmButton } from "@/components/confirm-button";
-import { ACTIVITY_KINDS, ActivityTimeline, kindCounts, stageTone, type ActivityKind } from "@/components/activity-timeline";
+import { ACTIVITY_KINDS, ActivityTimeline, kindCounts, type ActivityKind } from "@/components/activity-timeline";
 import { OPPORTUNITY_CATEGORIES, SOLUTION_SCOPES, getPlaybook, type OpportunityCategory, type SolutionScope } from "@/lib/industries";
 import { FACT_FIELDS, FACT_GROUPS, factLabel, factValueLabel } from "@/lib/profile/fields";
 import { PIPELINE_STAGES, stageLabel, verdictLabel } from "@/lib/pipeline/stages";
 import { stripQuoted } from "@/lib/mail/parse";
-import { deriveWorkflow, isResearchStale, researchAgeDays, defaultTabFor } from "@/lib/workflow";
+import { offerChangedSince } from "@/lib/offer-versions";
+import { deriveWorkflow, isResearchStale, researchAgeDays } from "@/lib/workflow";
 import { addNoteAction, chooseIdeaAction, removeBusinessAction, completeNextActionAction, generateDraftAction, investigateAction, markReplyHandledAction, reclassifyReplyAction, setBusinessEmailAction, setNextActionAction, setVerdictAction, updateStageAction, updateWebsiteAction } from "@/app/actions";
 
 const REPLY_LABEL: Record<string, string> = { wants_meeting: "Wants a meeting", interested: "Interested", wants_info: "Asks for more information", not_now: "Not now", declined: "Declined", unsubscribe: "Asked not to be contacted", wrong_person: "Points to someone else", other: "Other" };
-const REPLY_TONE: Record<string, Tone> = { wants_meeting: "ok", interested: "ok", wants_info: "info", not_now: "neutral", declined: "bad", unsubscribe: "bad", wrong_person: "info", other: "neutral" };
 
-const TABS = ["opportunities", "outreach", "profile", "activity"] as const;
-type Tab = (typeof TABS)[number];
+type Tab = "opportunities" | "outreach" | "profile" | "activity";
 
 export default async function BusinessPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<{ tab?: string; kind?: string; page?: string; draft?: string; ok?: string; error?: string }> }) {
   const { id } = await params;
@@ -28,6 +29,11 @@ export default async function BusinessPage({ params, searchParams }: { params: P
   const d = await getBusinessDetail(id);
   if (!d) notFound();
   const { business: b } = d;
+  const offerSettings = await getSettings();
+  const sellingMore = offerSettings.offers.length > 0;
+  const forOffer = sellerOf(offerSettings, b.offerId).offerName;
+  // The business is worked for the offer as it stood when its search was started; an edit since then is said, not applied.
+  const offerEdited = Boolean(b.investigatedAt) && (await offerChangedSince(b, offerSettings));
   const cfg = getConfig();
   const busy = d.activeJobs.length > 0 || b.status === "queued" || b.status === "investigating";
   const liveDrafts = d.drafts.filter((x) => x.status !== "archived");
@@ -38,19 +44,15 @@ export default async function BusinessPage({ params, searchParams }: { params: P
   /** A first email is on its way or out: the idea it raises is no longer swapped. */
   const emailed = d.drafts.some((x) => x.step === 0 && ["queued", "sending", "sent", "bounced"].includes(x.status));
   const obsByRef = new Map(d.observations.map((o) => [o.ref, o]));
-  const tab: Tab = sp.tab === "pages" ? "profile" : (TABS as readonly string[]).includes(sp.tab ?? "") ? (sp.tab as Tab) : (defaultTabFor(wf.next.kind) as Tab);
   const verified = d.facts.filter((f) => f.status === "verified");
   const gaps = d.facts.filter((f) => f.status === "not_found");
   const factByKey = new Map(d.facts.map((f) => [f.key, f]));
-  const counts: Record<Tab, number | null> = { opportunities: null, profile: verified.length + d.observations.length, outreach: liveDrafts.length + d.inbound.length, activity: d.activityCount };
-  const TAB_LABEL: Record<Tab, string> = { opportunities: "Idea", outreach: "Email", profile: "Research", activity: "History" };
   const stage = d.prospect?.stage ?? "discovered";
   const tabHref = (t: Tab) => `/businesses/${b.id}?tab=${t}`;
   const activityKind: ActivityKind = ACTIVITY_KINDS.some((k) => k.key === sp.kind) ? (sp.kind as ActivityKind) : "all";
   const activityPage = Math.max(1, Math.floor(Number(sp.page) || 1));
   const ACTIVITY_PAGE_SIZE = 25;
   const activityHref = (k: ActivityKind, page = 1) => `${tabHref("activity")}${k === "all" ? "" : `&kind=${k}`}${page > 1 ? `&page=${page}` : ""}#activity`;
-  const outreachHistory = true ? await businessActivities(b.id, { types: ["email", "call", "meeting", "note"], page: 1, pageSize: 8 }) : null;
   /** The short list on the right: the latest few events, newest first. */
   const recent = await businessActivities(b.id, { page: 1, pageSize: 6 });
   const showAllHistory = sp.tab === "activity" || Boolean(sp.kind || sp.page);
@@ -165,6 +167,27 @@ export default async function BusinessPage({ params, searchParams }: { params: P
                   </span>
                 )}
               </div>
+              {/* Which of the operator's offers the research and the emails are about, when there is more than one or a focus was given. */}
+              {(sellingMore || b.researchFocus) && (
+                <div className="text-xs text-ink-muted mt-1">
+                  {sellingMore && (
+                    <>
+                      Researched for: <span className="text-ink">{forOffer}</span>
+                    </>
+                  )}
+                  {sellingMore && b.researchFocus ? " · " : ""}
+                  {b.researchFocus && (
+                    <>
+                      Looking for: <span className="text-ink">{b.researchFocus}</span>
+                    </>
+                  )}
+                </div>
+              )}
+              {offerEdited && (
+                <div className="text-xs text-ink-muted mt-1" data-offer-edited>
+                  You changed this offer after this business was researched. Its research and emails still follow the earlier wording; research it again to use the new one.
+                </div>
+              )}
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <AutoRefresh active={busy} label={b.statusMessage ?? "Researching"} />
@@ -805,7 +828,9 @@ export default async function BusinessPage({ params, searchParams }: { params: P
                 <label className="sr-only" htmlFor="stage">
                   Move to stage
                 </label>
-                <select id="stage" className="select" name="stage" defaultValue={stage}>
+                {/* Keyed by the saved stage: after a move the menu is made anew with it. Without the key the form's own
+                    reset after the save could put the menu back on the stage it had before, though the move was saved. */}
+                <select key={stage} id="stage" className="select" name="stage" defaultValue={stage}>
                   {PIPELINE_STAGES.map((st) => (
                     <option key={st.key} value={st.key}>
                       {st.label}
@@ -1081,19 +1106,6 @@ function ListField({ label, items }: { label: string; items: string[] }) {
         <p className="text-xs text-ink-faint">none listed</p>
       )}
     </div>
-  );
-}
-function ContactRow({ icon, label, children }: { icon: "mail" | "phone" | "globe" | "building"; label: string; children: React.ReactNode }) {
-  return (
-    <li className="flex items-start gap-2.5 min-w-0">
-      <span className="w-7 h-7 rounded-lg bg-surface-3 text-ink-muted grid place-items-center shrink-0" title={label}>
-        <Icon name={icon} className="w-3.5 h-3.5" />
-      </span>
-      <div className="min-w-0 flex-1">
-        <div className="text-xs font-semibold text-ink-muted leading-tight">{label}</div>
-        <div className="min-w-0 leading-snug">{children}</div>
-      </div>
-    </li>
   );
 }
 function toLocalInput(iso: string) {

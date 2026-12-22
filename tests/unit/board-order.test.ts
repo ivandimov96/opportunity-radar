@@ -1,3 +1,4 @@
+import { firstRow } from "@/db/client";
 import { describe, expect, it } from "vitest";
 import { asc, eq, sql } from "drizzle-orm";
 import { useTempDb } from "../helpers";
@@ -6,7 +7,7 @@ import { newId } from "@/lib/ids";
 import { ensureProspect, moveOnBoard } from "@/lib/pipeline/prospects";
 
 async function column(db: Awaited<ReturnType<typeof useTempDb>>, stage: string) {
-  return (await db.select({ id: prospects.businessId, position: prospects.position }).from(prospects).where(eq(prospects.stage, stage)).orderBy(asc(sql`coalesce(${prospects.position}, 1000000000)`)).all()).map((r) => r.id);
+  return (await db.select({ id: prospects.businessId, position: prospects.position }).from(prospects).where(eq(prospects.stage, stage)).orderBy(asc(sql`coalesce(${prospects.position}, 1000000000)`))).map((r) => r.id);
 }
 
 describe("pipeline board order", () => {
@@ -14,7 +15,7 @@ describe("pipeline board order", () => {
     const db = await useTempDb();
     const ids = ["a", "b", "c", "d", "e"].map(() => newId());
     for (const [i, id] of ids.entries()) {
-      await db.insert(businesses).values({ id, name: `Shop ${i}`, nameNormalized: `shop ${i}`, industry: "auto_repair", firstProvider: "csv", priority: 50 - i }).run();
+      await db.insert(businesses).values({ id, name: `Shop ${i}`, nameNormalized: `shop ${i}`, industry: "auto_repair", firstProvider: "csv", priority: 50 - i });
       await ensureProspect(id, "qualified");
     }
     const [a, b, c, d, e] = ids;
@@ -34,6 +35,6 @@ describe("pipeline board order", () => {
     // Into a column that already has a card: a joins Contacted above c, in the order the operator dropped it.
     await moveOnBoard(a, "contacted", [a, c]);
     expect(await column(db, "contacted")).toEqual([a, c]);
-    expect((await db.select().from(prospects).where(eq(prospects.businessId, a)).get())?.stage).toBe("contacted");
+    expect((await db.select().from(prospects).where(eq(prospects.businessId, a)).then(firstRow))?.stage).toBe("contacted");
   });
 });

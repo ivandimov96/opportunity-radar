@@ -1,5 +1,5 @@
 import { gte, sql } from "drizzle-orm";
-import { getDb } from "@/db/client";
+import { getDb, firstRow } from "@/db/client";
 import { aiUsage } from "@/db/schema";
 import { newId } from "@/lib/ids";
 import { workspaceId } from "@/lib/workspace";
@@ -18,6 +18,19 @@ const PRICING: Record<string, { input: number; output: number; cacheRead: number
   "gpt-5-nano": { input: 0.05, output: 0.4, cacheRead: 0.005, cacheWrite: 0 },
 };
 
+/** Which list the prices above are: stored with every amount worked out from them. */
+export const AI_PRICING_VERSION = "ai-2026-10";
+
+/**
+ * The most a call can cost: every character of the request priced as input at the dearest input rate (a
+ * token is never shorter than about three characters of ordinary text, and a first write to the cache costs
+ * more than plain input), plus the whole output allowance.
+ */
+export function maxCostUsd(model: string, requestChars: number, maxOutputTokens: number): number {
+  const p = PRICING[model.replace(/^[a-z]+:/, "")] ?? { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 };
+  return (Math.ceil(requestChars / 3) * Math.max(p.input, p.cacheWrite) + maxOutputTokens * p.output) / 1_000_000;
+}
+
 export function estimateCostUsd(model: string, u: { input: number; output: number; cacheRead: number; cacheWrite: number }) {
   const p = PRICING[model.replace(/^[a-z]+:/, "")] ?? { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 };
   return (u.input * p.input + u.output * p.output + u.cacheRead * p.cacheRead + u.cacheWrite * p.cacheWrite) / 1_000_000;
@@ -29,14 +42,13 @@ export async function recordUsage(args: { stage: string; model: string; provider
   await db
     .insert(aiUsage)
     // Who the call was made for. Budgets are still counted over every workspace together.
-    .values({ id: newId(), workspaceId: await workspaceId(), stage: args.stage, model: args.provider ? `${args.provider}:${args.model}` : args.model, businessId: args.businessId ?? null, inputTokens: args.input, outputTokens: args.output, cacheReadTokens: args.cacheRead, cacheWriteTokens: args.cacheWrite, estimatedCostUsd: cost })
-    .run();
+    .values({ id: newId(), workspaceId: await workspaceId(), stage: args.stage, model: args.provider ? `${args.provider}:${args.model}` : args.model, businessId: args.businessId ?? null, inputTokens: args.input, outputTokens: args.output, cacheReadTokens: args.cacheRead, cacheWriteTokens: args.cacheWrite, estimatedCostUsd: cost });
   return cost;
 }
 
 export async function totalSpendUsd(): Promise<number> {
   const db = await getDb();
-  const row = await db.select({ total: sql<number>`coalesce(sum(${aiUsage.estimatedCostUsd}), 0)` }).from(aiUsage).get();
+  const row = await db.select({ total: sql<number>`coalesce(sum(${aiUsage.estimatedCostUsd}), 0)` }).from(aiUsage).then(firstRow);
   return row?.total ?? 0;
 }
 
@@ -47,7 +59,7 @@ export function monthStartIso(d = new Date()): string {
 
 export async function monthSpendUsd(): Promise<number> {
   const db = await getDb();
-  const row = await db.select({ total: sql<number>`coalesce(sum(${aiUsage.estimatedCostUsd}), 0)` }).from(aiUsage).where(gte(aiUsage.createdAt, monthStartIso())).get();
+  const row = await db.select({ total: sql<number>`coalesce(sum(${aiUsage.estimatedCostUsd}), 0)` }).from(aiUsage).where(gte(aiUsage.createdAt, monthStartIso())).then(firstRow);
   return row?.total ?? 0;
 }
 
@@ -56,7 +68,6 @@ export async function usageSummary() {
   const byStage = await db
     .select({ stage: aiUsage.stage, calls: sql<number>`count(*)`, cost: sql<number>`sum(${aiUsage.estimatedCostUsd})`, input: sql<number>`sum(${aiUsage.inputTokens})`, output: sql<number>`sum(${aiUsage.outputTokens})` })
     .from(aiUsage)
-    .groupBy(aiUsage.stage)
-    .all();
+    .groupBy(aiUsage.stage);
   return { total: await totalSpendUsd(), month: await monthSpendUsd(), byStage };
 }

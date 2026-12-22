@@ -10,6 +10,7 @@ import MailComposer from "nodemailer/lib/mail-composer";
 import { ImapFlow } from "imapflow";
 import { parseRawEmail } from "./parse";
 import { MailSendError, type InboundMessage, type InboxCursor, type MailProvider, type OutgoingMessage } from "./types";
+import { assertPublicMailServer } from "@/lib/research/url-guard";
 
 export interface SmtpImapConfig {
   provider: string;
@@ -18,6 +19,8 @@ export interface SmtpImapConfig {
   password: string;
   smtp: { host: string; port: number; secure: boolean };
   imap: { host: string; port: number };
+  /** The servers were typed in by the customer (not one of the known providers): checked before every connection. */
+  checkServers?: boolean;
   /**
    * Sign-in with a token instead of the password (Microsoft): called before every connection, it returns a valid
    * access token or throws with a plain reason. `password` is not used then.
@@ -49,11 +52,22 @@ export function smtpImapProvider(cfg: SmtpImapConfig): MailProvider {
       throw new MailSendError((err as Error).message, "auth");
     }
   };
+  // A server typed in by hand is checked each time before a connection is opened to it: a public address, a mail port.
+  const reachable = async (kind: "smtp" | "imap") => {
+    if (!cfg.checkServers) return;
+    try {
+      await assertPublicMailServer(cfg[kind].host, cfg[kind].port, kind);
+    } catch (err) {
+      throw new MailSendError((err as Error).message, "connection");
+    }
+  };
   const transport = async () => {
+    await reachable("smtp");
     const accessToken = await signIn();
     return nodemailer.createTransport({ host: cfg.smtp.host, port: cfg.smtp.port, secure: cfg.smtp.secure, auth: accessToken ? { type: "OAuth2", user: cfg.user, accessToken } : { user: cfg.user, pass: cfg.password }, connectionTimeout: 20_000, greetingTimeout: 20_000, socketTimeout: 45_000 });
   };
   const imap = async () => {
+    await reachable("imap");
     const accessToken = await signIn();
     return new ImapFlow({ host: cfg.imap.host, port: cfg.imap.port, secure: true, auth: accessToken ? { user: cfg.user, accessToken } : { user: cfg.user, pass: cfg.password }, logger: false, connectionTimeout: 20_000, socketTimeout: 60_000 });
   };

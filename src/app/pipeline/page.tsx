@@ -13,7 +13,6 @@ import { DateRangePicker } from "@/components/date-range";
 import { Card, EmptyState, Icon, PageHeader, Tabs } from "@/components/ui";
 import { getConfig } from "@/lib/config";
 import { describeRange, rangeBounds, rangeParams, resolveRange } from "@/lib/date-range";
-import { listPlaybooks } from "@/lib/industries";
 import { type PipelineStage } from "@/lib/pipeline/stages";
 import { HISTORY_KINDS, boardTotals, pipelineBoard, pipelineHistory, type HistoryKind } from "@/lib/queries";
 import { parseTableParams } from "@/lib/table";
@@ -30,7 +29,7 @@ export default async function PipelinePage({ searchParams }: { searchParams: Pro
   const sp = await searchParams;
   const t = parseTableParams(sp, { defaultSort: "priority", sortable: ["priority"], pageSize: HISTORY_PAGE_SIZE });
   const cfg = getConfig();
-  const readOnly = cfg.serverless && !cfg.TURSO_DATABASE_URL;
+  const readOnly = cfg.ephemeral;
   const view: "board" | "history" = sp.view === "history" ? "history" : "board";
   const period = resolveRange(sp);
   const bounds = rangeBounds(period);
@@ -108,7 +107,7 @@ export default async function PipelinePage({ searchParams }: { searchParams: Pro
         <>
           {readOnly && (
             <p className="mb-3 text-xs text-warn bg-warn/10 border border-warn/30 rounded-[var(--radius)] px-3 py-2" role="status">
-              This preview has no persistent database, so moving cards is disabled. Connect a Turso database to the Vercel project to enable it.
+              This deployment has no database of its own, so moving cards is disabled.
             </p>
           )}
           {outsidePeriod > 0 && (

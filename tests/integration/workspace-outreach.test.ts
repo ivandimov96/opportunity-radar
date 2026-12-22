@@ -6,6 +6,7 @@
  * other side is "not found", and AWAY is refused sending and inbox reading
  * until it has a mailbox of its own. The mailbox is the in-memory one.
  */
+import { firstRow } from "@/db/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
@@ -14,9 +15,8 @@ import { z } from "zod";
 // Which workspace acts is still decided by `runInWorkspace`, exactly as for a job.
 vi.mock("@/lib/auth", async (importOriginal) => ({ ...(await importOriginal<typeof import("@/lib/auth")>()), requireOwner: async () => ({}) }));
 vi.mock("next/cache", () => ({ revalidatePath: () => {} }));
-vi.mock("@/lib/jobs/kick", () => ({ kickWorker: () => {} }));
 
-import { resetEnv, useTempDb } from "../helpers";
+import { resetEnv, useTempDb, ownerDb } from "../helpers";
 import { cancelJobAction, retryJobAction, sendTestEmailAction, syncMailboxAction } from "@/app/actions";
 import { FIRST_WORKSPACE_ID, activities, aiUsage, businesses, campaigns, inboundEmails, investigations, jobs, opportunities, outreachDrafts, prospects } from "@/db/schema";
 import { callStructured } from "@/lib/ai/client";
@@ -52,22 +52,22 @@ describe("workspace isolation: emails, batches, sending and the pipeline", () =>
   const seed = (ws: string, name: string, email: string, status = "approved", extra: Partial<typeof outreachDrafts.$inferInsert> = {}) =>
     runInWorkspace(ws, async () => {
       const id = newId();
-      await db.insert(businesses).values({ id, workspaceId: ws, name, nameNormalized: name.toLowerCase(), industry: "home_services", firstProvider: "csv", country: "GB", status: "profiled", verdict: "qualified", email, emailStatus: "valid", emailSource: "site" }).run();
+      await db.insert(businesses).values({ id, workspaceId: ws, name, nameNormalized: name.toLowerCase(), industry: "home_services", firstProvider: "csv", country: "GB", status: "profiled", verdict: "qualified", email, emailStatus: "valid", emailSource: "site" });
       await ensureProspect(id, "ready_to_contact");
       const draftId = newId();
       const campaignId = (await openCampaign()).id;
-      await db.insert(outreachDrafts).values({ id: draftId, businessId: id, campaignId, step: 0, style: "personal", toEmail: email, subject: `Idea for ${name}`, body: BODY, claims: [], warnings: [], status, validation: { passed: true, issues: [], checkedAt: nowIso() }, ...extra }).run();
+      await db.insert(outreachDrafts).values({ id: draftId, businessId: id, campaignId, step: 0, style: "personal", toEmail: email, subject: `Idea for ${name}`, body: BODY, claims: [], warnings: [], status, validation: { passed: true, issues: [], checkedAt: nowIso() }, ...extra });
       return { id, draftId, campaignId };
     });
-  const draft = async (id: string) => (await db.select().from(outreachDrafts).where(eq(outreachDrafts.id, id)).get())!;
-  const due = () => db.update(jobs).set({ scheduledAt: new Date(Date.now() - 1000).toISOString() }).where(eq(jobs.status, "queued")).run();
+  const draft = async (id: string) => (await ownerDb().select().from(outreachDrafts).where(eq(outreachDrafts.id, id)).then(firstRow))!;
+  const due = () => ownerDb().update(jobs).set({ scheduledAt: new Date(Date.now() - 1000).toISOString() }).where(eq(jobs.status, "queued"));
   /** Everything of a workspace's business that this slice must not let the other side change. */
   const snapshot = async (businessId: string) =>
     JSON.stringify([
-      await db.select().from(outreachDrafts).where(eq(outreachDrafts.businessId, businessId)).all(),
-      await db.select().from(prospects).where(eq(prospects.businessId, businessId)).all(),
-      await db.select().from(activities).where(eq(activities.businessId, businessId)).all(),
-      await db.select().from(opportunities).where(eq(opportunities.businessId, businessId)).all(),
+      await ownerDb().select().from(outreachDrafts).where(eq(outreachDrafts.businessId, businessId)),
+      await ownerDb().select().from(prospects).where(eq(prospects.businessId, businessId)),
+      await ownerDb().select().from(activities).where(eq(activities.businessId, businessId)),
+      await ownerDb().select().from(opportunities).where(eq(opportunities.businessId, businessId)),
     ]);
 
   beforeEach(async () => {
@@ -85,7 +85,7 @@ describe("workspace isolation: emails, batches, sending and the pipeline", () =>
     // The open batch is found again, not created again, and is the workspace's own.
     expect((await runInWorkspace(HOME, () => openCampaign())).id).toBe(home.campaignId);
     expect((await runInWorkspace(AWAY, () => openCampaign())).id).toBe(away.campaignId);
-    expect(Object.fromEntries((await db.select().from(campaigns).all()).map((c) => [c.id, c.workspaceId]))).toEqual({ [home.campaignId]: HOME, [away.campaignId]: AWAY });
+    expect(Object.fromEntries((await ownerDb().select().from(campaigns)).map((c) => [c.id, c.workspaceId]))).toEqual({ [home.campaignId]: HOME, [away.campaignId]: AWAY });
 
     for (const [ws, mine, theirs] of [[HOME, home, away], [AWAY, away, home]] as const) {
       await runInWorkspace(ws, async () => {
@@ -115,9 +115,9 @@ describe("workspace isolation: emails, batches, sending and the pipeline", () =>
     const h2 = await seed(HOME, "Larkmoor Roofing", "info@larkmoor-roofing.example", "ready");
     const a1 = await seed(AWAY, "Oakbeck Plumbing", "hello@oakbeck-plumbing.example", "ready");
     const a2 = await seed(AWAY, "Tarnside Electrics", "desk@tarnside-electrics.example", "approved");
-    // As data written before batches had a workspace could look: AWAY's email filed under HOME's batch.
-    const stray = await seed(AWAY, "Wrenfield Glazing", "team@wrenfield-glazing.example", "ready", { campaignId: h1.campaignId });
-    const strayApproved = await seed(AWAY, "Yarrow Heating", "post@yarrow-heating.example", "approved", { campaignId: h1.campaignId });
+    // An email of AWAY filed under HOME's batch cannot exist any more: the database refuses a row that points
+    // into another workspace (it could before the tables carried their workspace).
+    await expect(seed(AWAY, "Wrenfield Glazing", "team@wrenfield-glazing.example", "ready", { campaignId: h1.campaignId })).rejects.toThrow();
 
     await runInWorkspace(HOME, async () => {
       expect(await approveAllReady(h1.campaignId)).toBe(2);
@@ -130,13 +130,11 @@ describe("workspace isolation: emails, batches, sending and the pipeline", () =>
     });
     expect([(await draft(h1.draftId)).status, (await draft(h2.draftId)).status]).toEqual(["queued", "queued"]);
     // AWAY's emails are exactly as they were: not approved, not queued, not moved to another batch.
-    expect([await draft(a1.draftId), await draft(a2.draftId), await draft(stray.draftId), await draft(strayApproved.draftId)].map((d) => [d.status, d.campaignId, d.messageId])).toEqual([
+    expect([await draft(a1.draftId), await draft(a2.draftId)].map((d) => [d.status, d.campaignId, d.messageId])).toEqual([
       ["ready", a1.campaignId, null],
       ["approved", a1.campaignId, null],
-      ["ready", h1.campaignId, null],
-      ["approved", h1.campaignId, null],
     ]);
-    expect((await db.select().from(jobs).all()).map((j) => [j.type, j.workspaceId])).toEqual([["send_email", HOME], ["send_email", HOME]]);
+    expect((await ownerDb().select().from(jobs)).map((j) => [j.type, j.workspaceId])).toEqual([["send_email", HOME], ["send_email", HOME]]);
 
     // "Stop" in AWAY, or with HOME's batch id from AWAY, stops nothing of HOME's.
     expect(await runInWorkspace(AWAY, () => cancelQueued(h1.campaignId))).toBe(0);
@@ -147,7 +145,7 @@ describe("workspace isolation: emails, batches, sending and the pipeline", () =>
     expect(await drainQueue(["send_email"])).toBe(2);
     expect(fakeMail().sent.map((m) => m.to).sort()).toEqual(["info@larkmoor-roofing.example", "office@fernhill-joinery.example"]);
     expect((await draft(h1.draftId)).status).toBe("sent");
-    expect((await db.select().from(campaigns).where(eq(campaigns.id, a1.campaignId)).get())!.status).toBe("open");
+    expect((await ownerDb().select().from(campaigns).where(eq(campaigns.id, a1.campaignId)).then(firstRow))!.status).toBe("open");
     expect((await draft(a2.draftId)).status).toBe("approved");
   });
 
@@ -167,7 +165,7 @@ describe("workspace isolation: emails, batches, sending and the pipeline", () =>
     const settings = await getSettings();
     const homeCopy = await seed(HOME, "Oakbeck Plumbing (ours)", "hello@oakbeck-plumbing.example", "ready");
     const awayCopy = await seed(AWAY, "Oakbeck Plumbing North", "hello@oakbeck-plumbing.example", "ready");
-    const biz = async (id: string) => (await db.select().from(businesses).where(eq(businesses.id, id)).get())!;
+    const biz = async (id: string) => (await ownerDb().select().from(businesses).where(eq(businesses.id, id)).then(firstRow))!;
     expect(await runInWorkspace(HOME, async () => contactBlockers(await biz(homeCopy.id), settings))).toEqual([]);
     expect(await runInWorkspace(AWAY, async () => contactBlockers(await biz(awayCopy.id), settings))).toEqual(["hello@oakbeck-plumbing.example was already emailed for Oakbeck Plumbing."]);
     // So HOME may approve its email to that address; AWAY may not approve a second one.
@@ -193,16 +191,16 @@ describe("workspace isolation: emails, batches, sending and the pipeline", () =>
       await expect(syncMailboxAction(new FormData())).rejects.toMatchObject(refused);
     });
     expect((await draft(away.draftId)).status).toBe("approved");
-    expect(await db.select().from(jobs).all()).toHaveLength(0);
+    expect(await ownerDb().select().from(jobs)).toHaveLength(0);
 
     // Even a send job that got into the queue for that workspace sends nothing and says why on the email.
-    await db.update(outreachDrafts).set({ status: "queued", messageId: "<a1@meadow.example>", scheduledAt: nowIso() }).where(eq(outreachDrafts.id, away.draftId)).run();
+    await ownerDb().update(outreachDrafts).set({ status: "queued", messageId: "<a1@meadow.example>", scheduledAt: nowIso() }).where(eq(outreachDrafts.id, away.draftId));
     const send = await runInWorkspace(AWAY, () => enqueueJob("send_email", { draftId: away.draftId }));
     const sync = await runInWorkspace(AWAY, () => enqueueJob("sync_mailbox", {}, { maxAttempts: 1 }));
     expect(await drainQueue(["send_email", "sync_mailbox"])).toBe(2);
     expect(fakeMail().sent).toEqual([]);
     expect(await draft(away.draftId)).toMatchObject({ status: "failed", lastError: NO_WORKSPACE_MAILBOX, sentAt: null });
-    const after = Object.fromEntries((await db.select().from(jobs).all()).map((j) => [j.id, j]));
+    const after = Object.fromEntries((await ownerDb().select().from(jobs)).map((j) => [j.id, j]));
     expect(after[send.id]).toMatchObject({ status: "failed", error: NO_WORKSPACE_MAILBOX });
     expect(after[sync.id]).toMatchObject({ status: "failed", error: `Inbox could not be read: ${NO_WORKSPACE_MAILBOX}` });
   });
@@ -212,20 +210,20 @@ describe("workspace isolation: emails, batches, sending and the pipeline", () =>
     const home = await seed(HOME, "Fernhill Joinery", "office@fernhill-joinery.example", "sent", { sentAt, messageId: "<h1@harbour-studio.example>" });
     // AWAY has an email marked as sent by hand (it cannot send); a message from that address is not HOME's reply.
     const away = await seed(AWAY, "Oakbeck Plumbing", "hello@oakbeck-plumbing.example", "sent", { sentAt, messageId: "<a1@meadow.example>" });
-    for (const x of [home, away]) await db.update(prospects).set({ stage: "contacted" }).where(eq(prospects.businessId, x.id)).run();
+    for (const x of [home, away]) await ownerDb().update(prospects).set({ stage: "contacted" }).where(eq(prospects.businessId, x.id));
     deliverToFakeInbox({ from: { address: "office@fernhill-joinery.example" }, subject: "Re: Idea for Fernhill Joinery", inReplyTo: "<h1@harbour-studio.example>", text: "Yes, call me on Thursday." });
     deliverToFakeInbox({ from: { address: "hello@oakbeck-plumbing.example" }, subject: "Re: Idea for Oakbeck Plumbing", inReplyTo: "<a1@meadow.example>", text: "Tell me more." });
 
     // The scheduler queues the inbox read for the mailbox's workspace only, under a key that names it.
     expect((await runScheduler()).sync).toBe(true);
-    expect((await db.select().from(jobs).where(eq(jobs.type, "sync_mailbox")).all()).map((j) => [j.workspaceId, j.idempotencyKey])).toEqual([[HOME, `sync_mailbox:${HOME}`]]);
+    expect((await ownerDb().select().from(jobs).where(eq(jobs.type, "sync_mailbox"))).map((j) => [j.workspaceId, j.idempotencyKey])).toEqual([[HOME, `sync_mailbox:${HOME}`]]);
     expect(await drainQueue(["sync_mailbox"])).toBe(1);
-    const inbound = await db.select().from(inboundEmails).all();
+    const inbound = await ownerDb().select().from(inboundEmails);
     expect(inbound.map((r) => [r.businessId, r.draftId, r.kind])).toEqual([[home.id, home.draftId, "reply"]]);
-    const stage = async (id: string) => (await db.select().from(prospects).where(eq(prospects.businessId, id)).get())!.stage;
+    const stage = async (id: string) => (await ownerDb().select().from(prospects).where(eq(prospects.businessId, id)).then(firstRow))!.stage;
     expect([await stage(home.id), await stage(away.id)]).toEqual(["replied", "contacted"]);
     // The reply's job runs where the reply lives.
-    expect((await db.select().from(jobs).where(eq(jobs.type, "process_reply")).all()).map((j) => j.workspaceId)).toEqual([HOME]);
+    expect((await ownerDb().select().from(jobs).where(eq(jobs.type, "process_reply"))).map((j) => j.workspaceId)).toEqual([HOME]);
   });
 
   it("treats an email, batch or business id of another workspace as not found, and changes nothing", async () => {
@@ -235,10 +233,10 @@ describe("workspace isolation: emails, batches, sending and the pipeline", () =>
     const awayFailed = await seed(AWAY, "Yarrow Heating", "post@yarrow-heating.example", "failed", { messageId: "<a4@meadow.example>" });
     const ideaId = newId();
     const investigationId = newId();
-    await db.insert(investigations).values({ id: investigationId, businessId: away.id, status: "done", startedAt: nowIso(), finishedAt: nowIso() }).run();
+    await runInWorkspace(AWAY, () => db.insert(investigations).values({ id: investigationId, businessId: away.id, status: "done", startedAt: nowIso(), finishedAt: nowIso() }));
     const idea = { investigationId, businessId: away.id, problemHypothesis: "Visits may be booked by phone.", proposedSolution: "A booking flow.", supportingFactKeys: [], assumptions: [], validationQuestions: [], implementationEffort: "small", reusability: "high", risks: [], scoreBreakdown: { attractiveness: [], confidence: [], notes: [] }, source: "ai" };
-    await db.insert(opportunities).values({ ...idea, id: newId(), rank: 1, role: "primary", title: "Book estimates online", category: "online_booking", attractivenessScore: 60, confidenceScore: 60 }).run();
-    await db.insert(opportunities).values({ ...idea, id: ideaId, rank: 2, role: "secondary", title: "Answer enquiries faster", category: "intake", attractivenessScore: 50, confidenceScore: 50 }).run();
+    await runInWorkspace(AWAY, () => db.insert(opportunities).values({ ...idea, id: newId(), rank: 1, role: "primary", title: "Book estimates online", category: "online_booking", attractivenessScore: 60, confidenceScore: 60 }));
+    await runInWorkspace(AWAY, () => db.insert(opportunities).values({ ...idea, id: ideaId, rank: 2, role: "secondary", title: "Answer enquiries faster", category: "intake", attractivenessScore: 50, confidenceScore: 50 }));
     const all = [away, awayApproved, awayExcluded, awayFailed];
     const before = await Promise.all(all.map((x) => snapshot(x.id)));
 
@@ -271,7 +269,7 @@ describe("workspace isolation: emails, batches, sending and the pipeline", () =>
       expect(await loadStoredPages(away.id, "https://oakbeck-plumbing.example", Number.POSITIVE_INFINITY)).toBeNull();
     });
     expect(await Promise.all(all.map((x) => snapshot(x.id)))).toEqual(before);
-    expect(await db.select().from(jobs).all()).toHaveLength(0);
+    expect(await ownerDb().select().from(jobs)).toHaveLength(0);
 
     // The same calls from the workspace that owns them do work (a job runs its handler exactly like this).
     await runInWorkspace(AWAY, async () => {
@@ -281,7 +279,7 @@ describe("workspace isolation: emails, batches, sending and the pipeline", () =>
       expect(await latestInvestigation(away.id)).not.toBeNull();
       expect(await chooseIdea(away.id, ideaId)).toMatchObject({ ok: true, title: "Answer enquiries faster" });
     });
-    expect((await db.select().from(prospects).where(eq(prospects.businessId, away.id)).get())!.stage).toBe("contacted");
+    expect((await ownerDb().select().from(prospects).where(eq(prospects.businessId, away.id)).then(firstRow))!.stage).toBe("contacted");
   });
 
   it("records which workspace a model call was made for", async () => {
@@ -291,20 +289,20 @@ describe("workspace isolation: emails, batches, sending and the pipeline", () =>
     await runInWorkspace(AWAY, call);
     await runInWorkspace(HOME, call);
     await call(); // no workspace set: the first one
-    expect((await db.select().from(aiUsage).all()).map((r) => r.workspaceId).sort()).toEqual([AWAY, HOME, HOME].sort());
+    expect((await ownerDb().select().from(aiUsage)).map((r) => r.workspaceId).sort()).toEqual([AWAY, HOME, HOME].sort());
   });
 
   it("lists, counts, retries and cancels only the acting workspace's jobs", async () => {
     const mine = await runInWorkspace(HOME, () => enqueueJob("generate_outreach", { businessId: "b-home", step: 0 }));
     const theirs = await runInWorkspace(AWAY, () => enqueueJob("generate_outreach", { businessId: "b-away", step: 0 }));
     const theirFailed = await runInWorkspace(AWAY, () => enqueueJob("investigate_business", { businessId: "b-away" }));
-    await db.update(jobs).set({ status: "failed", attempts: 3, error: "boom" }).where(eq(jobs.id, theirFailed.id)).run();
+    await ownerDb().update(jobs).set({ status: "failed", attempts: 3, error: "boom" }).where(eq(jobs.id, theirFailed.id));
     const form = (jobId: string) => {
       const fd = new FormData();
       fd.set("jobId", jobId);
       return fd;
     };
-    const row = async (id: string) => (await db.select().from(jobs).where(eq(jobs.id, id)).get())!;
+    const row = async (id: string) => (await ownerDb().select().from(jobs).where(eq(jobs.id, id)).then(firstRow))!;
 
     await runInWorkspace(HOME, async () => {
       expect((await recentJobs()).map((j) => j.id)).toEqual([mine.id]);

@@ -1,11 +1,13 @@
 "use server";
+import "@/lib/request-workspace";
+import { listUnresolved, resolve as resolveSpend } from "@/lib/spend/ledger";
 import { professionOf } from "@/lib/professions";
 import { countryName, findPlace, listCountries } from "@/lib/geo/world";
 import { addressGiven, addressProblems, formatAddress, tidyAddress, usesPostalCode } from "@/lib/address";
 import { and, eq, inArray } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
-import { getDb } from "@/db/client";
+import { getDb, firstRow } from "@/db/client";
 import { requireOwner } from "@/lib/auth";
 import { getConfig } from "@/lib/config";
 import { FIRST_WORKSPACE_ID, businesses, jobs, outreachDrafts, prospects, searches, searchResults } from "@/db/schema";
@@ -13,7 +15,7 @@ import { csvToCandidates, upsertCandidate, type DiscoveryProviderKey } from "@/l
 import { normalizeWebsite, websiteDomain } from "@/lib/discovery/normalize";
 import { newId, nowIso } from "@/lib/ids";
 import { enqueueJob } from "@/lib/jobs/queue";
-import { kickWorker } from "@/lib/jobs/kick";
+import { wakeJob } from "@/lib/jobs/queue";
 import { tryInvestigation, enqueueOutreach } from "@/lib/jobs/handlers";
 import { saveCandidates } from "@/lib/discovery/engine";
 import { isFirecrawlConfigured } from "@/lib/research/firecrawl";
@@ -44,19 +46,21 @@ import { REPLY_CATEGORIES, type ReplyCategory } from "@/lib/ai/schemas";
 import { composeEmailBody, signatureLines } from "@/lib/outreach/drafts";
 import { makeMessageId } from "@/lib/outreach/send";
 import { extraCityRuns, parseSearchForm, rawSearchValues, type RawSearchValues, type SearchFieldErrors } from "@/lib/search-input";
-import { assertBusinessInWorkspace, businessIdsOf, draftInWorkspace, searchInWorkspace, workspaceId } from "@/lib/workspace";
+import { assertBusinessInWorkspace, businessIdsOf, businessInWorkspace, draftInWorkspace, searchInWorkspace, workspaceId } from "@/lib/workspace";
+import { snapshotOffer, moveToCurrentOffer } from "@/lib/offer-versions";
+import { tooOften } from "@/lib/rate-limit";
 
 const str = (fd: FormData, k: string) => (fd.get(k)?.toString() ?? "").trim();
 
 /** An email or a reply belongs to the workspace of its business: one from another workspace is refused like the business itself would be. */
 const assertDraftInWorkspace = async (draftId: string) => {
   const db = await getDb();
-  const d = await db.select({ businessId: outreachDrafts.businessId }).from(outreachDrafts).where(eq(outreachDrafts.id, draftId)).get();
+  const d = await db.select({ businessId: outreachDrafts.businessId }).from(outreachDrafts).where(eq(outreachDrafts.id, draftId)).then(firstRow);
   if (d) await assertBusinessInWorkspace(d.businessId);
 };
 const assertReplyInWorkspace = async (inboundId: string) => {
   const db = await getDb();
-  const r = await db.select({ businessId: inboundEmails.businessId }).from(inboundEmails).where(eq(inboundEmails.id, inboundId)).get();
+  const r = await db.select({ businessId: inboundEmails.businessId }).from(inboundEmails).where(eq(inboundEmails.id, inboundId)).then(firstRow);
   if (r) await assertBusinessInWorkspace(r.businessId);
 };
 
@@ -64,9 +68,12 @@ export type CreateSearchState = { errors: SearchFieldErrors; values: RawSearchVa
 
 /** Validates the search form; returns field errors (re-rendering the form with the submitted values) or starts discovery and redirects. */
 export async function createSearch(_prev: CreateSearchState, fd: FormData): Promise<CreateSearchState> {
-  await requireOwner();
+  const actor = await requireOwner();
   const parsed = parseSearchForm(fd);
   if (!parsed.ok) return { errors: parsed.errors, values: parsed.raw };
+  // A form that is in order counts as a try: starting searches is not something to do many times a minute.
+  const fast = await tooOften(actor.id, "search");
+  if (fast) return { errors: { form: fast }, values: rawSearchValues(fd) };
   // "Also search" cities: the same search once more per city, each a search of its own with its own results and cost.
   const runs = [parsed, ...extraCityRuns(fd, parsed.values.city ?? "")];
   // The plan's monthly searches: said here, before anything is created or spent.
@@ -75,29 +82,32 @@ export async function createSearch(_prev: CreateSearchState, fd: FormData): Prom
   const db = await getDb();
   const ws = await workspaceId();
   const ids: string[] = [];
+  // The offer as it stands now: what every business of these searches is researched and written to for,
+  // whatever is changed in Settings afterwards.
+  const pinSettings = await getSettings();
   for (const { values: v, filters, name } of runs) {
     const id = newId();
+    const offerVersionId = await snapshotOffer(pinSettings, filters.offerId);
     await db
       .insert(searches)
-      .values({ id, workspaceId: ws, name, industry: v.industry, categoryQuery: v.categoryQuery ?? null, keywords: v.keywords ?? null, country: v.country, region: v.region ?? null, city: v.city ?? null, maxResults: v.maxResults, requireWebsite: v.requireWebsite, autoInvestigate: v.autoInvestigate, filters, providers: v.providers as DiscoveryProviderKey[], status: "queued" })
-      .run();
+      .values({ id, workspaceId: ws, offerVersionId, name, industry: v.industry, categoryQuery: v.categoryQuery ?? null, keywords: v.keywords ?? null, country: v.country, region: v.region ?? null, city: v.city ?? null, maxResults: v.maxResults, requireWebsite: v.requireWebsite, autoInvestigate: v.autoInvestigate, filters, providers: v.providers as DiscoveryProviderKey[], status: "queued" });
     await enqueueJob("discover_search", { searchId: id }, { idempotencyKey: `discover:${id}` });
     ids.push(id);
   }
-  kickWorker();
   redirect(ids.length === 1 ? `/searches/${ids[0]}` : `/searches?ok=${encodeURIComponent(`${ids.length} searches started, one per city.`)}`);
 }
 
 export async function rerunSearch(fd: FormData) {
-  await requireOwner();
+  const actor = await requireOwner();
+  const fast = await tooOften(actor.id, "search");
+  if (fast) redirect(withMessage(`/searches/${str(fd, "searchId")}`, "error", fast));
   const id = str(fd, "searchId");
   if (!(await searchInWorkspace(id))) return;
   const searchRoom = await room("searches");
   if (searchRoom.left < 1) redirect(withMessage(`/searches/${id}`, "error", searchRoom.reason!));
   const db = await getDb();
-  await db.update(searches).set({ status: "queued", error: null, updatedAt: nowIso() }).where(eq(searches.id, id)).run();
+  await db.update(searches).set({ status: "queued", error: null, updatedAt: nowIso() }).where(eq(searches.id, id));
   await enqueueJob("discover_search", { searchId: id }, { idempotencyKey: `discover:${id}` });
-  kickWorker();
   revalidatePath(`/searches/${id}`);
 }
 
@@ -105,9 +115,15 @@ export async function investigateAction(fd: FormData) {
   await requireOwner();
   const id = str(fd, "businessId");
   const mode = fd.get("mode");
+  // Researching a business again is new work: it is done for the offer as it stands now. A first research
+  // keeps the version its search pinned.
+  if (await businessInWorkspace(id)) {
+    const db = await getDb();
+    const done = await db.select({ at: businesses.investigatedAt }).from(businesses).where(eq(businesses.id, id)).then(firstRow);
+    if (done?.at) await moveToCurrentOffer(id, await getSettings());
+  }
   const full = await tryInvestigation(id, mode === "recrawl" || mode === "reanalyze" ? mode : "auto");
   if (full) redirect(withMessage(`/businesses/${id}`, "error", full));
-  kickWorker();
   revalidatePath(`/businesses/${id}`);
 }
 
@@ -123,9 +139,9 @@ export async function investigateManyAction(fd: FormData) {
   const cols = { id: businesses.id, website: businesses.website, status: businesses.status, leadScore: businesses.leadScore, kind: businesses.kind };
   let targets: { id: string; website: string | null; status: string; leadScore: number | null; kind: string }[] = [];
   if (searchId) {
-    targets = await db.select(cols).from(searchResults).innerJoin(businesses, eq(searchResults.businessId, businesses.id)).where(and(eq(searchResults.searchId, searchId), mine)).all();
+    targets = await db.select(cols).from(searchResults).innerJoin(businesses, eq(searchResults.businessId, businesses.id)).where(and(eq(searchResults.searchId, searchId), mine));
   } else if (ids.length) {
-    targets = await db.select(cols).from(businesses).where(and(inArray(businesses.id, ids), mine)).all();
+    targets = await db.select(cols).from(businesses).where(and(inArray(businesses.id, ids), mine));
   }
   // Best leads first: the queue is FIFO, so enqueue order is investigation order.
   targets.sort((a, b) => (b.leadScore ?? 0) - (a.leadScore ?? 0));
@@ -141,7 +157,6 @@ export async function investigateManyAction(fd: FormData) {
     if (planFull) break;
     n++;
   }
-  if (n) kickWorker();
   revalidatePath(searchId ? `/searches/${searchId}` : "/businesses");
   if (planFull) redirect(withMessage(searchId ? `/searches/${searchId}` : "/businesses", "error", n ? `Research started for ${n}. The rest was not started: ${planFull}` : planFull));
 }
@@ -155,6 +170,20 @@ export async function setWorkspacePlanAction(fd: FormData) {
   redirect(withMessage(settingsHref("usage"), ok ? "ok" : "error", ok ? "Plan changed." : "That plan cannot be set for this account."));
 }
 
+/**
+ * The operator's decision on a cost nobody could account for (the connection broke after a paid request went
+ * out): it was charged, at the most it could have cost, or it was not. Only the product's own workspace.
+ */
+export async function resolveSpendAction(fd: FormData) {
+  const user = await requireOwner();
+  if (user.workspaceId !== FIRST_WORKSPACE_ID) redirect("/");
+  const id = str(fd, "id");
+  const row = (await listUnresolved(200)).find((r) => r.id === id);
+  const ok = row ? await resolveSpend(id, str(fd, "outcome") === "charged" ? { charged: row.reserved } : "not_charged") : false;
+  revalidatePath("/system");
+  redirect(withMessage("/system", ok ? "ok" : "error", ok ? "Recorded." : "That entry was already decided."));
+}
+
 /** Write (or rewrite) the email for a business; an optional note tells the writer what to change. */
 export async function generateDraftAction(fd: FormData) {
   await requireOwner();
@@ -163,7 +192,6 @@ export async function generateDraftAction(fd: FormData) {
   const step = Number(str(fd, "step") || 0);
   if (!isWrittenStep(step)) return;
   await enqueueOutreach(businessId, { step, feedback: str(fd, "feedback") || null });
-  kickWorker();
   revalidatePath(`/businesses/${businessId}`);
   revalidatePath("/outreach");
 }
@@ -176,7 +204,7 @@ export async function moveOnBoardAction(businessId: string, stage: PipelineStage
   const cfg = getConfig();
   // Without a shared database every serverless instance has its own copy, so a move would seem to
   // succeed and then vanish (or appear to move other cards) on the next request. Refuse it honestly.
-  if (cfg.serverless && !cfg.TURSO_DATABASE_URL) return { ok: false, error: "this preview has no persistent database, so moves cannot be saved (connect a Turso database in the Vercel project settings)" };
+  if (cfg.ephemeral) return { ok: false, error: "this deployment has no database of its own, so moves cannot be saved" };
   try {
     await assertBusinessInWorkspace(businessId);
     await moveOnBoard(businessId, stage, orderedIds);
@@ -210,7 +238,7 @@ export async function addNoteAction(fd: FormData) {
   await logActivity(businessId, type, content);
   if (type !== "note") {
     const db = await getDb();
-    const p = await db.select().from(prospects).where(eq(prospects.businessId, businessId)).get();
+    const p = await db.select().from(prospects).where(eq(prospects.businessId, businessId)).then(firstRow);
     if (p && ["discovered", "researching", "qualified", "ready_to_contact"].includes(p.stage)) await setStage(businessId, "contacted", `${type} logged`);
   }
   revalidatePath(`/businesses/${businessId}`);
@@ -239,7 +267,7 @@ export async function snoozeNextActionAction(fd: FormData) {
   if (!Number.isInteger(days) || days < 1 || days > 365) return;
   await assertBusinessInWorkspace(businessId);
   const db = await getDb();
-  const p = await db.select().from(prospects).where(eq(prospects.businessId, businessId)).get();
+  const p = await db.select().from(prospects).where(eq(prospects.businessId, businessId)).then(firstRow);
   if (!p?.nextAction) return;
   await setNextAction(businessId, p.nextAction, dueInDays(days).toISOString());
   for (const path of ["/todo", "/", "/businesses", `/businesses/${businessId}`]) revalidatePath(path);
@@ -251,7 +279,7 @@ export async function completeNextActionAction(fd: FormData) {
   const businessId = str(fd, "businessId");
   await assertBusinessInWorkspace(businessId);
   const db = await getDb();
-  const p = await db.select().from(prospects).where(eq(prospects.businessId, businessId)).get();
+  const p = await db.select().from(prospects).where(eq(prospects.businessId, businessId)).then(firstRow);
   if (!p?.nextAction) return;
   await logActivity(businessId, "note", `Done: ${p.nextAction}`, { nextActionAt: p.nextActionAt });
   // An action the app planned is remembered as done, so the same one does not come back.
@@ -269,14 +297,16 @@ export async function updateWebsiteAction(fd: FormData) {
   const website = normalizeWebsite(str(fd, "website"));
   await assertBusinessInWorkspace(id);
   const db = await getDb();
-  await db.update(businesses).set({ website, websiteDomain: websiteDomain(website), status: website ? "new" : "no_website", statusMessage: website ? null : "No website on record", updatedAt: nowIso() }).where(eq(businesses.id, id)).run();
+  await db.update(businesses).set({ website, websiteDomain: websiteDomain(website), status: website ? "new" : "no_website", statusMessage: website ? null : "No website on record", updatedAt: nowIso() }).where(eq(businesses.id, id));
   await logActivity(id, "note", website ? `Website set to ${website}` : "Website cleared");
-  if (website && fd.get("investigate") !== "off" && !(await tryInvestigation(id))) kickWorker();
+  if (website && fd.get("investigate") !== "off") await tryInvestigation(id);
   revalidatePath(`/businesses/${id}`);
 }
 
 export async function importCsvAction(fd: FormData) {
-  await requireOwner();
+  const actor = await requireOwner();
+  const fast = await tooOften(actor.id, "import");
+  if (fast) redirect(withMessage("/searches/new", "error", fast));
   const file = fd.get("file");
   const industry = str(fd, "industry") || "generic";
   const country = (str(fd, "country") || "US").toUpperCase();
@@ -290,11 +320,10 @@ export async function importCsvAction(fd: FormData) {
   if (!candidates.length) redirect(`/import?error=${encodeURIComponent(errors.join("; ") || "No rows found")}`);
   const db = await getDb();
   const id = newId();
-  await db.insert(searches).values({ id, workspaceId: await workspaceId(), name: `CSV import: ${file.name}`, industry, country, region, city, maxResults: candidates.length, providers: ["csv"], requireWebsite: false, autoInvestigate, status: "done", stats: { providerResults: { csv: { found: candidates.length, error: errors.length ? `${errors.length} row error(s): ${errors.slice(0, 3).join("; ")}` : undefined } }, created: 0, merged: 0, skippedNoWebsite: 0, total: 0, attribution: ["Operator-supplied CSV import"] } }).run();
+  await db.insert(searches).values({ id, workspaceId: await workspaceId(), name: `CSV import: ${file.name}`, industry, country, region, city, maxResults: candidates.length, providers: ["csv"], requireWebsite: false, autoInvestigate, status: "done", stats: { providerResults: { csv: { found: candidates.length, error: errors.length ? `${errors.length} row error(s): ${errors.slice(0, 3).join("; ")}` : undefined } }, created: 0, merged: 0, skippedNoWebsite: 0, total: 0, attribution: ["Operator-supplied CSV import"] } });
   let created = 0;
   let merged = 0;
   let rank = 0;
-  let queued = 0;
   let removedEarlier = 0;
   for (const c of candidates) {
     // A business the operator removed earlier is not brought back by a file either.
@@ -306,16 +335,15 @@ export async function importCsvAction(fd: FormData) {
     rank++;
     if (r.wasNew) created++;
     else merged++;
-    await db.insert(searchResults).values({ searchId: id, businessId: r.businessId, rank, wasNew: r.wasNew }).onConflictDoNothing().run();
+    await db.insert(searchResults).values({ searchId: id, businessId: r.businessId, rank, wasNew: r.wasNew }).onConflictDoNothing();
     await ensureProspect(r.businessId);
     if (autoInvestigate) {
-      const b = await db.select({ website: businesses.website, status: businesses.status }).from(businesses).where(eq(businesses.id, r.businessId)).get();
-      if (b?.website && b.status !== "profiled" && !(await tryInvestigation(r.businessId))) queued++;
+      const b = await db.select({ website: businesses.website, status: businesses.status }).from(businesses).where(eq(businesses.id, r.businessId)).then(firstRow);
+      if (b?.website && b.status !== "profiled") await tryInvestigation(r.businessId);
     }
   }
-  const s = (await db.select().from(searches).where(eq(searches.id, id)).get())!;
-  await db.update(searches).set({ stats: { ...s.stats!, created, merged, total: rank, skippedRemoved: removedEarlier } }).where(eq(searches.id, id)).run();
-  if (queued) kickWorker();
+  const s = (await db.select().from(searches).where(eq(searches.id, id)).then(firstRow))!;
+  await db.update(searches).set({ stats: { ...s.stats!, created, merged, total: rank, skippedRemoved: removedEarlier } }).where(eq(searches.id, id));
   redirect(`/searches/${id}`);
 }
 
@@ -354,8 +382,8 @@ export async function retryJobAction(fd: FormData) {
   const id = str(fd, "jobId");
   const db = await getDb();
   // Only a job of the acting workspace: another workspace's job id changes nothing.
-  await db.update(jobs).set({ status: "queued", attempts: 0, error: null, lockedBy: null, scheduledAt: nowIso() }).where(and(eq(jobs.id, id), eq(jobs.workspaceId, await workspaceId()), inArray(jobs.status, ["failed", "queued"]))).run();
-  kickWorker();
+  await db.update(jobs).set({ status: "queued", attempts: 0, error: null, lockedBy: null, scheduledAt: nowIso() }).where(and(eq(jobs.id, id), eq(jobs.workspaceId, await workspaceId()), inArray(jobs.status, ["failed", "queued"])));
+  await wakeJob(id).catch(() => {}); // not this workspace's job, or not queued: nothing to wake
   revalidatePath("/system");
 }
 
@@ -365,16 +393,16 @@ export async function cancelJobAction(fd: FormData) {
   const id = str(fd, "jobId");
   const db = await getDb();
   const ws = await workspaceId();
-  const job = await db.select().from(jobs).where(and(eq(jobs.id, id), eq(jobs.workspaceId, ws))).get();
-  const res = await db.update(jobs).set({ status: "failed", error: "Canceled by the operator", finishedAt: nowIso(), lockedBy: null }).where(and(eq(jobs.id, id), eq(jobs.workspaceId, ws), eq(jobs.status, "queued"))).run();
-  if (job && res.rowsAffected) {
+  const job = await db.select().from(jobs).where(and(eq(jobs.id, id), eq(jobs.workspaceId, ws))).then(firstRow);
+  const res = await db.update(jobs).set({ status: "failed", error: "Canceled by the operator", finishedAt: nowIso(), lockedBy: null }).where(and(eq(jobs.id, id), eq(jobs.workspaceId, ws), eq(jobs.status, "queued")));
+  if (job && (res.rowCount ?? 0)) {
     // What the job was for must not look "in progress" forever.
     if (job.type === "discover_search") {
-      await db.update(searches).set({ status: "failed", error: "Canceled by the operator", updatedAt: nowIso() }).where(and(eq(searches.id, String(job.payload.searchId)), eq(searches.workspaceId, ws), eq(searches.status, "queued"))).run();
+      await db.update(searches).set({ status: "failed", error: "Canceled by the operator", updatedAt: nowIso() }).where(and(eq(searches.id, String(job.payload.searchId)), eq(searches.workspaceId, ws), eq(searches.status, "queued")));
     } else if (job.type === "investigate_business") {
       const businessId = String(job.payload.businessId);
-      const biz = await db.select({ investigatedAt: businesses.investigatedAt }).from(businesses).where(eq(businesses.id, businessId)).get();
-      await db.update(businesses).set({ status: biz?.investigatedAt ? "profiled" : "new", statusMessage: "Investigation canceled by the operator", updatedAt: nowIso() }).where(and(eq(businesses.id, businessId), eq(businesses.workspaceId, ws), eq(businesses.status, "queued"))).run();
+      const biz = await db.select({ investigatedAt: businesses.investigatedAt }).from(businesses).where(eq(businesses.id, businessId)).then(firstRow);
+      await db.update(businesses).set({ status: biz?.investigatedAt ? "profiled" : "new", statusMessage: "Investigation canceled by the operator", updatedAt: nowIso() }).where(and(eq(businesses.id, businessId), eq(businesses.workspaceId, ws), eq(businesses.status, "queued")));
     }
   }
   revalidatePath("/system");
@@ -389,7 +417,7 @@ export async function saveCandidatesAction(fd: FormData) {
   const all = fd.get("all") === "on";
   const investigate = fd.get("investigate") === "on";
   const db = await getDb();
-  const search = await db.select().from(searches).where(and(eq(searches.id, searchId), eq(searches.workspaceId, await workspaceId()))).get();
+  const search = await db.select().from(searches).where(and(eq(searches.id, searchId), eq(searches.workspaceId, await workspaceId()))).then(firstRow);
   if (!search || (!all && !ids.length)) return;
   const outcome = await saveCandidates(db, search, all ? undefined : ids);
   let queued = 0;
@@ -399,7 +427,6 @@ export async function saveCandidatesAction(fd: FormData) {
       if (await tryInvestigation(t.id)) break; // the plan's monthly research is used up
       queued++;
     }
-    if (queued) kickWorker();
   }
   const stats = search.stats ? { ...search.stats } : null;
   if (stats) {
@@ -408,7 +435,7 @@ export async function saveCandidatesAction(fd: FormData) {
     stats.merged = (stats.merged ?? 0) + outcome.merged;
     stats.queuedForInvestigation = (stats.queuedForInvestigation ?? 0) + queued;
     stats.notes = [...(stats.notes ?? []), `Operator saved ${outcome.created + outcome.merged} candidate(s) (${outcome.created} new, ${outcome.merged} merged)${queued ? `; ${queued} queued for investigation` : investigate ? "; investigation needs FIRECRAWL_API_KEY" : ""}`];
-    await db.update(searches).set({ stats, updatedAt: nowIso() }).where(eq(searches.id, searchId)).run();
+    await db.update(searches).set({ stats, updatedAt: nowIso() }).where(eq(searches.id, searchId));
   }
   revalidatePath(`/searches/${searchId}`);
 }
@@ -431,7 +458,9 @@ const withMessage = (path: string, key: "ok" | "error", message: string) => {
  * suggested for.
  */
 export async function suggestSubjectsAction(fd: FormData) {
-  await requireOwner();
+  const actor = await requireOwner();
+  const fast = await tooOften(actor.id, "subjects");
+  if (fast) redirect(withMessage(`/outreach/${str(fd, "draftId")}`, "error", fast));
   const id = str(fd, "draftId");
   await assertDraftInWorkspace(id);
   const here = `/outreach/${id}`;
@@ -500,7 +529,6 @@ export async function sendCampaignAction(fd: FormData) {
   revalidatePath("/outreach");
   revalidatePath("/pipeline");
   if (!res.ok) redirect(withMessage("/outreach/send", "error", res.error ?? "Nothing was sent"));
-  kickWorker();
   redirect(withMessage("/outreach?tab=sent", "ok", `${res.queued} email${res.queued === 1 ? "" : "s"} queued${res.skipped ? `, ${res.skipped} held back` : ""}. They go out one at a time.`));
 }
 
@@ -514,10 +542,9 @@ export async function cancelQueuedAction(fd: FormData) {
 export async function retryFailedAction(fd: FormData) {
   await requireOwner();
   await assertDraftInWorkspace(str(fd, "draftId"));
-  const ok = await retryFailed(str(fd, "draftId"));
-  if (ok) kickWorker();
+  const done = await retryFailed(str(fd, "draftId"));
   revalidatePath("/outreach");
-  redirect(withMessage(backTo(fd, "/outreach?tab=sent"), ok ? "ok" : "error", ok ? "Trying again now." : "This email cannot be retried."));
+  redirect(withMessage(backTo(fd, "/outreach?tab=sent"), done ? "ok" : "error", done === "sent" ? "It had gone out after all: it is in your Sent folder, so nothing was sent again." : done ? "Trying again now." : "This email cannot be retried."));
 }
 
 /**
@@ -532,8 +559,8 @@ export async function markDraftSentAction(fd: FormData) {
   const cur = await draftInWorkspace(id);
   if (!cur || !["ready", "approved", "needs_review", "failed"].includes(cur.status)) redirect(backTo(fd, "/outreach"));
   const at = nowIso();
-  await db.update(outreachDrafts).set({ status: "sent", sentAt: at, lastError: null, messageId: cur.messageId ?? makeMessageId((await mailboxFor()).address ?? "manual@local"), updatedAt: at }).where(eq(outreachDrafts.id, id)).run();
-  await db.insert(emailEvents).values({ id: newId(), draftId: id, businessId: cur.businessId, type: "sent", detail: { by: "operator", manual: true } }).run();
+  await db.update(outreachDrafts).set({ status: "sent", sentAt: at, lastError: null, messageId: cur.messageId ?? makeMessageId((await mailboxFor()).address ?? "manual@local"), updatedAt: at }).where(eq(outreachDrafts.id, id));
+  await db.insert(emailEvents).values({ id: newId(), draftId: id, businessId: cur.businessId, type: "sent", detail: { by: "operator", manual: true } });
   await logActivity(cur.businessId, "email", `Marked as sent by you: "${cur.subject ?? "(no subject)"}"${cur.toEmail ? ` to ${cur.toEmail}` : ""}`, { draftId: id });
   if (cur.step === 0) await advanceStageIfBehind(cur.businessId, "contacted", "outreach email sent by the operator");
   revalidatePath("/outreach");
@@ -543,11 +570,12 @@ export async function markDraftSentAction(fd: FormData) {
 
 /** Read the inbox now instead of waiting for the next scheduled check. */
 export async function syncMailboxAction(fd: FormData) {
-  await requireOwner();
+  const actor = await requireOwner();
+  const fast = await tooOften(actor.id, "inbox");
+  if (fast) redirect(withMessage(backTo(fd, "/outreach?tab=sent"), "error", fast));
   const box = await mailboxFor();
   if (!box.enabled) redirect(withMessage(backTo(fd, "/outreach?tab=sent"), "error", box.reason ?? "No mailbox is connected."));
   await enqueueJob("sync_mailbox", {}, { idempotencyKey: syncMailboxKey(await workspaceId()), maxAttempts: 1 });
-  kickWorker();
   redirect(withMessage(backTo(fd, "/outreach?tab=sent"), "ok", "Checking the inbox now."));
 }
 
@@ -559,28 +587,27 @@ export async function setBusinessEmailAction(fd: FormData) {
   const back = backTo(fd, `/businesses/${id}`);
   const email = normalizeAddress(str(fd, "email"));
   const db = await getDb();
-  const biz = await db.select().from(businesses).where(and(eq(businesses.id, id), eq(businesses.workspaceId, await workspaceId()))).get();
+  const biz = await db.select().from(businesses).where(and(eq(businesses.id, id), eq(businesses.workspaceId, await workspaceId()))).then(firstRow);
   if (!biz) redirect(back);
   if (!email) redirect(withMessage(back, "error", "Enter an email address"));
   const check = await checkEmailAddress(email, { mx: getConfig().RESEARCH_FOOTPRINT });
   if (check.status === "invalid") redirect(withMessage(back, "error", `That address cannot be used: ${check.reason}.`));
-  await db.update(businesses).set({ email, emailSource: "manual", emailSourceUrl: null, emailStatus: check.status, updatedAt: nowIso() }).where(eq(businesses.id, id)).run();
+  await db.update(businesses).set({ email, emailSource: "manual", emailSourceUrl: null, emailStatus: check.status, updatedAt: nowIso() }).where(eq(businesses.id, id));
   await logActivity(id, "note", `Email address set by hand: ${email}`);
   // Emails still under review now have a recipient: re-check them (saving re-runs the recipient checks).
-  const open = await db.select().from(outreachDrafts).where(and(eq(outreachDrafts.businessId, id), inArray(outreachDrafts.status, ["needs_review", "ready", "approved"]))).all();
+  const open = await db.select().from(outreachDrafts).where(and(eq(outreachDrafts.businessId, id), inArray(outreachDrafts.status, ["needs_review", "ready", "approved"])));
   const settings = await getSettings();
   for (const d of open) {
     const blockers = await contactBlockers({ ...biz, email, emailStatus: check.status }, settings);
     const issues = [...(d.validation?.issues ?? []).filter((i) => i.code !== "recipient"), ...blockers.map((message) => ({ severity: "block" as const, code: "recipient", message }))];
     const passed = !issues.some((i) => i.severity === "block");
-    await db.update(outreachDrafts).set({ toEmail: email, validation: { ...(d.validation ?? { checkedAt: nowIso() }), issues, passed }, status: d.status === "approved" && passed ? "approved" : passed ? "ready" : "needs_review", updatedAt: nowIso() }).where(eq(outreachDrafts.id, d.id)).run();
+    await db.update(outreachDrafts).set({ toEmail: email, validation: { ...(d.validation ?? { checkedAt: nowIso() }), issues, passed }, status: d.status === "approved" && passed ? "approved" : passed ? "ready" : "needs_review", updatedAt: nowIso() }).where(eq(outreachDrafts.id, d.id));
   }
   // Research that stopped for lack of an address continues; a qualified business gets its email written.
   if (biz.verdict === "no_contact" && biz.website) {
     const full = await tryInvestigation(id);
     if (full) redirect(withMessage(back, "error", `Saved. ${full}`));
-    kickWorker();
-  } else if (await maybeAutoDraft(id)) kickWorker();
+  } else await maybeAutoDraft(id);
   revalidatePath(`/businesses/${id}`);
   revalidatePath("/outreach");
   redirect(withMessage(back, "ok", biz.verdict === "no_contact" ? "Saved. Research continues now." : "Saved."));
@@ -596,7 +623,6 @@ export async function chooseIdeaAction(fd: FormData) {
   const back = `/businesses/${businessId}?tab=opportunities`;
   if (!res.ok) redirect(withMessage(back, "error", res.error));
   const writing = await maybeAutoDraft(businessId);
-  if (writing) kickWorker();
   revalidatePath(`/businesses/${businessId}`);
   revalidatePath("/outreach");
   redirect(withMessage(back, "ok", `“${res.title}” is now the idea to raise.${writing ? " Its email is being written." : ""}`));
@@ -610,11 +636,11 @@ export async function setVerdictAction(fd: FormData) {
   await assertBusinessInWorkspace(id);
   const db = await getDb();
   const reason = verdict === "qualified" ? "Qualified by you." : "Set aside by you as not a fit.";
-  await db.update(businesses).set({ verdict, verdictReasons: [reason], statusMessage: verdict === "qualified" ? "Qualified by you" : "Not a fit (your decision)", updatedAt: nowIso() }).where(eq(businesses.id, id)).run();
+  await db.update(businesses).set({ verdict, verdictReasons: [reason], statusMessage: verdict === "qualified" ? "Qualified by you" : "Not a fit (your decision)", updatedAt: nowIso() }).where(eq(businesses.id, id));
   await logActivity(id, "note", reason);
   await syncStageWithVerdict(id, verdict);
-  if (verdict === "qualified" && (await maybeAutoDraft(id))) kickWorker();
-  if (verdict === "not_a_fit") await db.update(outreachDrafts).set({ status: "archived", updatedAt: nowIso() }).where(and(eq(outreachDrafts.businessId, id), inArray(outreachDrafts.status, ["needs_review", "ready", "approved", "excluded"]))).run();
+  if (verdict === "qualified") await maybeAutoDraft(id);
+  if (verdict === "not_a_fit") await db.update(outreachDrafts).set({ status: "archived", updatedAt: nowIso() }).where(and(eq(outreachDrafts.businessId, id), inArray(outreachDrafts.status, ["needs_review", "ready", "approved", "excluded"])));
   revalidatePath(`/businesses/${id}`);
   revalidatePath("/outreach");
   revalidatePath("/pipeline");
@@ -638,9 +664,9 @@ export async function markReplyHandledAction(fd: FormData) {
   const id = str(fd, "inboundId");
   await assertReplyInWorkspace(id);
   const db = await getDb();
-  const row = await db.select().from(inboundEmails).where(and(eq(inboundEmails.id, id), inArray(inboundEmails.businessId, businessIdsOf(db, await workspaceId())))).get();
+  const row = await db.select().from(inboundEmails).where(and(eq(inboundEmails.id, id), inArray(inboundEmails.businessId, businessIdsOf(db, await workspaceId())))).then(firstRow);
   if (!row) return;
-  await db.update(inboundEmails).set({ handledAt: row.handledAt ? null : nowIso() }).where(eq(inboundEmails.id, id)).run();
+  await db.update(inboundEmails).set({ handledAt: row.handledAt ? null : nowIso() }).where(eq(inboundEmails.id, id));
   if (!row.handledAt) await logActivity(row.businessId, "note", "Reply handled.", { inboundId: id });
   revalidatePath(backTo(fd, "/"));
   revalidatePath("/");
@@ -651,11 +677,14 @@ export async function markReplyHandledAction(fd: FormData) {
 const SETTINGS_FIELDS: Record<string, (keyof AppSettings)[]> = {
   // The postal address is saved from its parts (see saveSettingsAction); the one line is put together from them.
   sender: ["senderName", "senderTitle", "senderCompany", "senderWebsite", "addressStreet", "addressPostalCode", "addressCity", "addressCountry", "addressRegion"],
-  offer: ["offer", "offerResult", "firstStep"],
-  audience: ["targetKinds", "targetPlaces", "targetSizes", "targetNeedsWebsite", "targetNeedsPhone", "fitSigns", "excludeKinds"],
+  // The kind, the name and the other offers are saved only when the form carries them (the first-run setup asks for less).
+  offer: ["offer", "offerResult", "firstStep", "offerKind", "offerName", "offers"],
+  audience: ["targetKinds", "targetPlaces", "targetSizes", "targetNeedsWebsite", "targetNeedsPhone", "excludeKinds"],
+  // How a good customer is recognised: a step of its own in the first-run setup, part of "Who do you sell to?" in Settings.
+  fit: ["fitSigns", "exampleCustomers"],
   tone: ["bookingLink", "proofPoints", "voiceSamples"],
   signature: ["signature"],
-  sending: ["dailySendCap", "sendSpacingSeconds", "sendWindowStart", "sendWindowEnd"],
+  sending: ["dailySendCap", "sendSpacingSeconds", "sendWindowStart", "sendWindowEnd", "timeZone"],
   followups: ["followUpDays", "followUpCount", "recontactDays"],
   countries: ["allowedCountries"],
   autopilot: ["sendMode", "holdHours"],
@@ -668,7 +697,7 @@ const SETTINGS_FIELDS: Record<string, (keyof AppSettings)[]> = {
   budget: ["monthlyAiBudgetUsd"],
 };
 /** Cards that hold what a person wrote about themselves: never reset by a button. */
-const NOT_RESETTABLE = new Set(["sender", "offer", "audience", "tone", "signature", "budget"]);
+const NOT_RESETTABLE = new Set(["sender", "offer", "audience", "fit", "tone", "signature", "budget"]);
 
 /**
  * "Reset to defaults" on a Settings page: every setting of the page's cards goes back to how the app ships.
@@ -697,12 +726,15 @@ export async function saveSettingsAction(fd: FormData) {
     // One line of the Replies card per kind of reply: what happens, and the operator's own instruction.
     if (key === "replyRules") patch[key] = Object.fromEntries(REPLY_KINDS.map((kind) => [kind, { action: str(fd, `replyAction_${kind}`), note: str(fd, `replyNote_${kind}`) }]));
   }
-  for (const key of sections.flatMap((name) => SETTINGS_FIELDS[name] ?? []).filter((k) => k !== "replyRules")) patch[key] = switches.includes(key) ? fd.get(key) === "on" : (fd.get(key)?.toString() ?? "");
+  for (const key of sections.flatMap((name) => SETTINGS_FIELDS[name] ?? []).filter((k) => k !== "replyRules")) {
+    if ((key === "offerKind" || key === "offerName" || key === "offers") && !fd.has(key)) continue;
+    patch[key] = switches.includes(key) ? fd.get(key) === "on" : (fd.get(key)?.toString() ?? "");
+  }
   // The profile fields keep to their rules (src/lib/profile-rules.ts): a value that breaks one is not saved.
   const refused = applyProfileRules(patch);
   const before = await getSettings();
   if (sections.includes("sender")) {
-    // The postal address is given in parts and each part is checked; the line that ends every email is made from them.
+    // The postal address is given in parts and each part is checked; the one line kept on file is made from them.
     const parts = tidyAddress({ street: String(patch.addressStreet ?? ""), postalCode: String(patch.addressPostalCode ?? ""), city: String(patch.addressCity ?? ""), country: String(patch.addressCountry ?? "") });
     const keys = ["addressStreet", "addressPostalCode", "addressCity", "addressCountry", "addressRegion"] as const;
     if (!addressGiven(parts) && before.postalAddress && !before.addressStreet) {
@@ -731,6 +763,15 @@ export async function saveSettingsAction(fd: FormData) {
     if (fd.get("useDetails")) patch.signature = "";
   }
   let after = await saveSettings(patch);
+  // An offer without a name or a real description is not kept: say so instead of dropping it silently.
+  if (typeof patch.offers === "string") {
+    let asked = 0;
+    try {
+      const rows: unknown = JSON.parse(patch.offers || "[]");
+      if (Array.isArray(rows)) asked = rows.filter((r) => String(r?.name ?? "").trim() || String(r?.offer ?? "").trim()).length;
+    } catch {}
+    if (asked > after.offers.length) refused.push("An offer was left out: each one needs a name and a full sentence on what it is.");
+  }
   // A head start chosen with the offer ("what kind of business are you?") also names who such a seller usually
   // writes to and what a good fit looks like. Only what is still empty is filled: nothing of the person's own is replaced.
   const head = sections.includes("offer") ? professionOf(str(fd, "profession")) : null;
@@ -739,6 +780,7 @@ export async function saveSettingsAction(fd: FormData) {
     if (!after.targetKinds.length) start.targetKinds = head.kinds;
     if (!after.fitSigns) start.fitSigns = head.fitSigns;
     if (!after.offerKind) start.offerKind = head.offerKind;
+    start.profession = head.key;
     if (Object.keys(start).length) after = await saveSettings(start);
   }
   // Choosing to send on its own is the operator's decision and is written down as one.
@@ -759,7 +801,7 @@ export async function saveSettingsAction(fd: FormData) {
         : sections.includes("audience")
           ? ["audience", [after.targetKinds.length ? null : "at least one kind of business", after.targetPlaces.length ? null : "at least one place"]]
           : null;
-    const here = sections.includes("sender") ? "you" : sections.includes("offer") ? "offer" : sections.includes("audience") ? "audience" : sections.includes("tone") ? "extras" : null;
+    const here = sections.includes("sender") ? "you" : sections.includes("offer") ? "offer" : sections.includes("audience") ? "audience" : sections.includes("fit") ? "fit" : sections.includes("tone") ? "extras" : null;
     if (refused.length && here) redirect(withMessage(then.replace(/step=[a-z]+$/, `step=${here}`), "error", `Not saved. ${refused.join(" ")}`));
     // Saving a tab in Settings stays where it is; a step of the first-run setup moves on.
     const moving = !then.endsWith(`step=${here}`);
@@ -800,7 +842,9 @@ export async function removeSuppressionAction(fd: FormData) {
 
 /** "Add mailbox": signs in to the mailbox with what was typed and stores it for this workspace only when that works. */
 export async function connectMailboxAction(fd: FormData) {
-  await requireOwner();
+  const actor = await requireOwner();
+  const fast = await tooOften(actor.id, "mailbox");
+  if (fast) redirect(withMessage(str(fd, "from") === "setup" ? "/setup?step=mailbox" : settingsHref("mailbox"), "error", fast));
   const res = await connectMailbox({ provider: str(fd, "provider"), address: str(fd, "address"), password: String(fd.get("password") ?? ""), user: str(fd, "user"), smtpHost: str(fd, "smtpHost"), smtpPort: str(fd, "smtpPort"), imapHost: str(fd, "imapHost"), imapPort: str(fd, "imapPort") });
   revalidatePath("/", "layout");
   // From the first-run setup: back to it (to the same step when it did not work, on to the end when it did).
@@ -827,7 +871,7 @@ export async function removeMailboxAction(fd: FormData) {
   await requireOwner();
   const address = await removeMailbox(str(fd, "mailboxId"));
   revalidatePath("/", "layout");
-  redirect(withMessage(settingsHref("mailbox"), address ? "ok" : "error", address ? `${address} was removed.` : "That mailbox is no longer there."));
+  redirect(withMessage(settingsHref("mailbox"), address ? "ok" : "error", address ? `${address} was removed, and what was stored to open it is deleted. If it was connected by signing in with Microsoft, you can also withdraw this app's access in your Microsoft account.` : "That mailbox is no longer there."));
 }
 
 /** Chooses the mailbox new emails are sent from. */
@@ -847,7 +891,9 @@ async function mailboxOfForm(fd: FormData) {
 
 /** Checks one mailbox's connection (sign-in to send and to read) without sending anything. */
 export async function testMailboxAction(fd: FormData) {
-  await requireOwner();
+  const actor = await requireOwner();
+  const fast = await tooOften(actor.id, "mailbox");
+  if (fast) redirect(withMessage(settingsHref("mailbox"), "error", fast));
   const box = await mailboxOfForm(fd);
   const provider = box?.enabled ? await getMailProvider(undefined, box.address) : null;
   if (!provider) redirect(withMessage(settingsHref("mailbox"), "error", box?.reason ?? "No mailbox is connected."));
@@ -862,7 +908,9 @@ export async function testMailboxAction(fd: FormData) {
 
 /** Sends one test email to the operator's own address, with the signature exactly as recipients will see it. */
 export async function sendTestEmailAction(fd?: FormData) {
-  await requireOwner();
+  const actor = await requireOwner();
+  const fast = await tooOften(actor.id, "testEmail");
+  if (fast) redirect(withMessage(settingsHref("mailbox"), "error", fast));
   // A workspace without a mailbox of its own sends nothing, not even a test.
   const box = (fd ? await mailboxOfForm(fd) : null) ?? (await mailboxFor());
   const provider = box.enabled ? await getMailProvider(undefined, box.address) : null;

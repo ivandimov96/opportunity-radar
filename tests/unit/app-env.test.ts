@@ -22,13 +22,15 @@ describe("which environment a process is", () => {
 });
 
 describe("settings that do not fit their environment", () => {
-  const production = { NODE_ENV: "production", AUTH_SECRET: "a-long-secret-for-signing", MAILBOX_SECRET: "another-long-secret", APP_URL: "https://app.radar.example", TURSO_DATABASE_URL: "libsql://radar.example", TURSO_AUTH_TOKEN: "t", CRON_SECRET: "c", ACCOUNT_SMTP_HOST: "smtp.radar.example", VERCEL: "1", VERCEL_ENV: "production" };
+  const production = { NODE_ENV: "production", AUTH_SECRET: "a-long-secret-for-signing", MAILBOX_SECRET: "another-long-secret", APP_URL: "https://app.radar.example", DATABASE_URL: "postgres://radar_app:pw@db.radar.example/radar", ACCOUNT_SMTP_HOST: "smtp.radar.example", VERCEL: "1", VERCEL_ENV: "production" };
 
   it("stops development and tests from opening the hosted database", () => {
-    expect(checkEnvironment({ NODE_ENV: "development", TURSO_DATABASE_URL: "libsql://radar.example" }).blocking).toHaveLength(1);
-    expect(checkEnvironment({ VITEST: "true", TURSO_DATABASE_URL: "libsql://radar.example" }).blocking).toHaveLength(1);
-    expect(checkEnvironment({ NODE_ENV: "development", TURSO_DATABASE_URL: "libsql://radar-dev.example", DEV_REMOTE_DATABASE: "allow" }).blocking).toEqual([]);
-    expect(checkEnvironment({ NODE_ENV: "development", DATABASE_PATH: "./data/dev.db" })).toEqual({ env: "development", blocking: [], warnings: [] });
+    expect(checkEnvironment({ NODE_ENV: "development", DATABASE_URL: "postgres://radar_app:pw@db.radar.example/radar" }).blocking).toHaveLength(1);
+    expect(checkEnvironment({ VITEST: "true", DATABASE_URL: "postgres://radar_app:pw@db.radar.example/radar" }).blocking).toHaveLength(1);
+    expect(checkEnvironment({ NODE_ENV: "development", DATABASE_URL: "postgres://radar_app:pw@dev-db.radar.example/radar", DEV_REMOTE_DATABASE: "allow" }).blocking).toEqual([]);
+    // The local cluster, by address or by default, is what development and tests are for.
+    expect(checkEnvironment({ NODE_ENV: "development", DATABASE_URL: "postgres://radar_app_local@127.0.0.1:54329/radar_dev" })).toEqual({ env: "development", blocking: [], warnings: [] });
+    expect(checkEnvironment({ NODE_ENV: "development" })).toEqual({ env: "development", blocking: [], warnings: [] });
   });
 
   it("says in development that the product's own emails are real", () => {
@@ -46,9 +48,11 @@ describe("settings that do not fit their environment", () => {
   it("lists what production still lacks, one line each", () => {
     const bare = checkEnvironment({ NODE_ENV: "production", VERCEL: "1", VERCEL_ENV: "production" });
     expect(bare.blocking).toEqual([]);
-    for (const word of ["AUTH_SECRET", "MAILBOX_SECRET", "APP_URL", "hosted database", "CRON_SECRET", "emails of its own"]) expect(bare.warnings.join("\n")).toContain(word);
+    for (const word of ["AUTH_SECRET", "MAILBOX_SECRET", "APP_URL", "No database (DATABASE_URL)", "emails of its own"]) expect(bare.warnings.join("\n")).toContain(word);
     expect(checkEnvironment({ ...production, APP_URL: "http://app.radar.example" }).warnings.join(" ")).toMatch(/https/);
     expect(checkEnvironment({ ...production, APP_URL: "https://localhost:3000" }).warnings.join(" ")).toMatch(/this computer/);
-    expect(checkEnvironment({ NODE_ENV: "production", DATABASE_PATH: "./data/dev.db", AUTH_SECRET: "a-long-secret-for-signing" }).warnings.join(" ")).toMatch(/development database/);
+    expect(checkEnvironment({ ...production, DATABASE_URL: "postgres://radar_app_local@127.0.0.1:54329/radar_dev" }).warnings.join(" ")).toMatch(/development database/);
+    // The application must not hold the keys to the schema.
+    expect(checkEnvironment({ ...production, DATABASE_URL: "postgres://neondb_owner:pw@db.radar.example/radar" }).warnings.join(" ")).toMatch(/restricted role/);
   });
 });

@@ -2,12 +2,12 @@ import Link from "next/link";
 import { ConfirmButton } from "@/components/confirm-button";
 import { Badge, Callout, Card, Flash, Icon, KeyValue, PageHeader, type Tone, EmptyLine } from "@/components/ui";
 import { usageSummary } from "@/lib/ai/usage";
-import { getConfig, integrationStatus, MAIL_PRESETS } from "@/lib/config";
+import { getConfig, integrationStatus } from "@/lib/config";
 import { listMailboxes, mailboxFor, NO_WORKSPACE_MAILBOX } from "@/lib/mail";
 import { microsoftConfigured } from "@/lib/mail/microsoft";
 import { MailboxForm } from "./mailbox-form";
 import { Pager, clampPage } from "@/components/table";
-import { Block, Field as FormField, Fields, Group, ModeTile, NumberInput, Row, SettingsForm, Toggle } from "./parts";
+import { Block, Group, ModeTile, NumberInput, Row, SettingsForm, Toggle } from "./parts";
 import { SaveBar } from "./save-bar";
 import { ProfileStepFields, PROFILE_STEP_SECTIONS, PROFILE_STEP_TEXT } from "./profile-steps";
 import { countryName, listCountries, regionName } from "@/lib/geo/world";
@@ -17,12 +17,12 @@ import { workspaceId } from "@/lib/workspace";
 import { listSuppressions } from "@/lib/email/suppression";
 import { listRemoved } from "@/lib/pipeline/removed";
 import { verdictLabel } from "@/lib/pipeline/stages";
-import { workerStatus } from "@/lib/jobs/worker";
-import { signatureBlock, signatureLines } from "@/lib/outreach/drafts";
+import { workerStatus } from "@/lib/jobs/queue";
 import { creditsUsedThisMonth } from "@/lib/research/stored";
 import { usageTotal } from "@/lib/discovery/usage";
-import { getSettings, getState, missingSenderDetails, saysEnough, monthlyAiBudgetUsd, searchTargetsText, replyRulesOf, searchTargetsOf } from "@/lib/settings";
-import { autopilotStatus, TRUST_MIN_MANUAL } from "@/lib/outreach/autopilot";
+import { getSettings, getState, missingSenderDetails, saysEnough, monthlyAiBudgetUsd, replyRulesOf, searchTargetsOf } from "@/lib/settings";
+import { HOST_ZONE } from "@/lib/zoned";
+import { autopilotStatus } from "@/lib/outreach/autopilot";
 import { AUTO_SEARCH_CREDITS, AUTO_SEARCH_RESULTS } from "@/lib/discovery/auto-search";
 import { SETTINGS_TABS, settingsHref, type SettingsTab } from "@/lib/settings-nav";
 import { addSuppressionAction, setWorkspacePlanAction, removeMailboxAction, setDefaultMailboxAction, allowBusinessAgainAction, removeSuppressionAction, resumeAutopilotAction, saveSettingsAction, sendTestEmailAction, syncMailboxAction, testMailboxAction } from "@/app/actions";
@@ -69,7 +69,7 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
   const removedHref = (page: number) => `/settings?tab=do-not-contact${removedQuery ? `&rq=${encodeURIComponent(removedQuery)}` : ""}${page > 1 ? `&rp=${page}` : ""}#removed`;
   const integ = integrationStatus();
   const countries = tab === "sender" ? listCountries().map((c) => ({ code: c.code, name: c.name })).sort((x, y) => x.name.localeCompare(y.name)) : [];
-  const worker = workerStatus();
+  const worker = await workerStatus();
   const missing = missingSenderDetails(s);
   const tone = (st: string): Tone => (st === "live" ? "ok" : st === "missing_credentials" ? "warn" : "neutral");
   const Bar = ({ used, limit, unit }: { used: number; limit: number; unit: string }) => {
@@ -186,7 +186,6 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
                       <div className="flex items-start gap-3">
                         <span className="w-10 h-10 rounded-lg bg-white border border-black/5 grid place-items-center shrink-0" aria-hidden="true">
                           {MAIL_LOGO[m.provider] ? (
-                            // eslint-disable-next-line @next/next/no-img-element
                             <img src={MAIL_LOGO[m.provider]} alt="" className="max-w-7 max-h-6 w-auto h-auto" />
                           ) : (
                             <Icon name="mail" className="w-5 h-5 text-slate-500" />
@@ -289,7 +288,17 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
             <Row label="Pause between two emails" help="So they do not all leave at the same moment." htmlFor="sendSpacingSeconds">
               <NumberInput name="sendSpacingSeconds" value={s.sendSpacingSeconds} unit="seconds" min={20} />
             </Row>
-            <Row label="Sending hours" help="Emails only leave between these two times, by the clock of the computer the app runs on." htmlFor="sendWindowStart">
+            <Row label="Time zone" help="The sending hours below, the daily limit and weekdays are read by the clock of this place." htmlFor="timeZone">
+              <select className="select" id="timeZone" name="timeZone" defaultValue={s.timeZone}>
+                <option value="">The clock of the server ({HOST_ZONE()})</option>
+                {Intl.supportedValuesOf("timeZone").map((z) => (
+                  <option key={z} value={z}>
+                    {z.replace(/_/g, " ")}
+                  </option>
+                ))}
+              </select>
+            </Row>
+            <Row label="Sending hours" help="Emails only leave between these two times, in the time zone above." htmlFor="sendWindowStart">
               <div className="flex items-center gap-2">
                 <select className="select" id="sendWindowStart" name="sendWindowStart" defaultValue={s.sendWindowStart} aria-label="Send from">
                   {HOURS.slice(0, 24).map((h) => (
@@ -794,10 +803,10 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
             <Block>
               <KeyValue
                 rows={[
-                  { k: "Worker", v: worker.running ? <Badge tone="ok" dot>running · {worker.active} active</Badge> : <Badge tone="warn" dot>not running in this process</Badge> },
+                  { k: "Worker", v: worker.running ? <Badge tone="ok" dot>running · {worker.active} active</Badge> : <Badge tone="warn" dot>not running: no background work is being done</Badge> },
                   { k: "Pages read per business", v: `up to ${cfg.RESEARCH_MAX_PAGES}` },
                   { k: "Research without a public email", v: cfg.RESEARCH_REQUIRE_EMAIL ? "stops after 2 pages" : "continues" },
-                  { k: "Database", v: <code className="text-xs">{cfg.TURSO_DATABASE_URL ? "hosted" : cfg.DATABASE_PATH}</code> },
+                  { k: "Database", v: <code className="text-xs">{cfg.databaseHosted ? "PostgreSQL, hosted" : "PostgreSQL, this computer"}</code> },
                 ]}
               />
               <Link href="/system" className="btn btn-sm mt-4">

@@ -31,15 +31,42 @@ Nothing is ever sent without your approval of each email and your click.
 
 ## Quick start
 
-Requirements: Node 22+, pnpm 11+. No Docker; a local SQLite file.
+Requirements: Node 24, pnpm 11+, PostgreSQL 17 (`brew install postgresql@17`). No Docker: `pnpm dev` runs a local database cluster of its own in `data/pg`.
 
 ```bash
 pnpm install
 cp .env.example .env.development.local   # add your keys (see below)
-pnpm dev                 # http://localhost:3000, background worker included
+pnpm dev                 # http://localhost:3000: starts the local database, the web app and the worker
 ```
 
-Keys in `.env.development.local` (production has its own: `.env.production.example`; each has a free tier or is pay-as-you-go):
+Without any key the product still runs: sign up (the first account owns the first workspace), then
+`pnpm db:seed` fills it with 28 invented businesses in every state of the journey, on `.example` addresses,
+so every screen has something to show. Nothing is fetched, no model is called, nothing is sent.
+
+| Command | What it does |
+|---|---|
+| `pnpm dev` | The local database, the web application (port 3000) and the worker |
+| `pnpm verify` | Type check, lint, all tests, both builds, the worker's start-up test, the browser tests |
+| `pnpm test` / `pnpm test:e2e` | The tests on a real PostgreSQL / the browser tests |
+| `pnpm db:studio` | A viewer on the local data |
+| `pnpm env:check` | Says what a settings file is missing, by name |
+
+What needs which setting:
+
+| To do this | Set |
+|---|---|
+| Run the product locally, with sample data | nothing |
+| Find businesses on the map | `SERPER_API_KEY` |
+| Read their websites | `FIRECRAWL_API_KEY` |
+| Analyse them and write emails | `ANTHROPIC_API_KEY` |
+| Send and read email | a mailbox connected in Settings (no key) |
+| Sign in with Google or Microsoft | their client id and secret |
+| Send without a person pressing Send | `AUTOMATIC_SENDING=on`, and the owner's choice in Settings |
+
+Versions: Node 24, pnpm 11, PostgreSQL 17, Next.js 16, Drizzle 0.45, Graphile Worker 0.18, Better Auth 1.7.
+How it is built: `docs/ARCHITECTURE.md`. Running it: `docs/OPERATIONS.md`. Going live: `docs/migration/CUTOVER.md`.
+
+Keys in `.env.development.local` (production has its own, listed in `docs/OPERATIONS.md`; each has a free tier or is pay-as-you-go):
 
 | Key | For | Without it |
 |---|---|---|
@@ -55,7 +82,9 @@ sending is refused until that is done. Details: [docs/OPERATIONS.md](docs/OPERAT
 
 | Command | What it does |
 |---|---|
-| `pnpm dev` / `pnpm build` / `pnpm start` | The app, with the background worker and scheduler inside |
+| `pnpm dev` | The local PostgreSQL, the web app and the worker (two processes). `pnpm dev:web` and `pnpm worker` run each alone |
+| `pnpm build` / `pnpm start` | The web app only. Background work needs `pnpm worker` beside it |
+| `pnpm db:migrate` / `pnpm db:studio` | Apply the migrations (as the owner) / look at the data in a browser |
 | `pnpm test` | Unit and integration tests (in-memory database, no network, no spend) |
 | `pnpm test:e2e` | Browser journey on a production build, with an in-memory mailbox |
 | `pnpm typecheck` | TypeScript |

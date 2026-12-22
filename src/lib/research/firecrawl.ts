@@ -12,6 +12,8 @@
  */
 import { getConfig } from "@/lib/config";
 import { assertPublicUrl } from "./url-guard";
+import { newId } from "@/lib/ids";
+import { BudgetExceededError, markUnresolved, release as releaseSpend, reserve, settle as settleSpend, spendPeriod } from "@/lib/spend/ledger";
 
 export class FirecrawlError extends Error {
   constructor(
@@ -140,13 +142,36 @@ function errorMessage(text: string, status: number) {
   }
 }
 
-async function request<T>(path: string, body: unknown, opts: { signal?: AbortSignal; timeoutMs: number; method?: "POST" | "GET" }): Promise<T> {
+/** The price list this code was written against: one credit for a page, one for a site map. */
+export const FIRECRAWL_PRICING_VERSION = "firecrawl-2026-06";
+
+/**
+ * Sets the most a call can cost aside against the product's monthly credits before it goes out (the cost
+ * ledger, src/lib/spend/ledger.ts): two jobs racing for the last credits cannot both get them. Every attempt
+ * is a request of its own to Firecrawl and is set aside on its own.
+ */
+async function setAside(credits: number): Promise<string> {
+  const cfg = getConfig();
+  try {
+    return await reserve({ kind: "crawl", unit: "credits", key: `firecrawl:${newId()}`, amount: credits, limit: cfg.FIRECRAWL_MONTHLY_CREDIT_BUDGET, period: spendPeriod(), provider: "firecrawl", pricingVersion: FIRECRAWL_PRICING_VERSION });
+  } catch (err) {
+    if (err instanceof BudgetExceededError) throw new FirecrawlCreditsError(`The monthly budget for reading websites is used up (${err.used} of ${cfg.FIRECRAWL_MONTHLY_CREDIT_BUDGET} credits spent or set aside). It renews next month; FIRECRAWL_MONTHLY_CREDIT_BUDGET raises it.`);
+    throw err;
+  }
+}
+
+/**
+ * `charge`: the most this call can cost, in credits, and what it did cost once the answer is known. A call
+ * without it is free (the account's own figures).
+ */
+async function request<T>(path: string, body: unknown, opts: { signal?: AbortSignal; timeoutMs: number; method?: "POST" | "GET"; charge?: { max: number; actual: (answer: T) => number } }): Promise<T> {
   const cfg = getConfig();
   if (!cfg.firecrawl.enabled) throw new FirecrawlUnavailableError();
   const f = fetchImpl ?? ((input, init) => fetch(input, init));
   const method = opts.method ?? "POST";
   const maxAttempts = 4;
   for (let attempt = 1; ; attempt++) {
+    const reservation = opts.charge ? await setAside(opts.charge.max) : null;
     await acquire(opts.signal);
     let res: Response;
     try {
@@ -159,6 +184,9 @@ async function request<T>(path: string, body: unknown, opts: { signal?: AbortSig
       });
     } catch (err) {
       release();
+      // No answer: Firecrawl may have done the work and counted it, or not. The credits stay set aside until
+      // someone looks (System page); another attempt is a new request and is set aside on its own.
+      if (reservation) await markUnresolved(reservation, `No answer from Firecrawl: ${(err as Error).message}`).catch(() => {});
       if (opts.signal?.aborted) throw err;
       if (attempt < maxAttempts) {
         await sleep(backoffBaseMs * 2 ** (attempt - 1), opts.signal);
@@ -167,7 +195,23 @@ async function request<T>(path: string, body: unknown, opts: { signal?: AbortSig
       throw new FirecrawlError(`Firecrawl request failed: ${(err as Error).message}`, null, true);
     }
     release();
-    if (res.ok) return (await res.json()) as T;
+    if (res.ok) {
+      let answer: T;
+      try {
+        answer = (await res.json()) as T;
+      } catch (err) {
+        // Answered and counted, but unreadable: what it cost is not known.
+        if (reservation) await markUnresolved(reservation, "Firecrawl answered with something that could not be read").catch(() => {});
+        throw new FirecrawlError(`Firecrawl returned an unreadable answer: ${(err as Error).message}`, res.status, true);
+      }
+      if (reservation) await settleSpend(reservation, Math.max(0, Math.min(opts.charge!.max, opts.charge!.actual(answer))));
+      return answer;
+    }
+    // A refusal (the key, the credits, the request itself, "slow down") charged nothing; after a server error it is not known.
+    if (reservation) {
+      if (res.status >= 400 && res.status < 500 && res.status !== 408) await releaseSpend(reservation, `Firecrawl HTTP ${res.status}`).catch(() => {});
+      else await markUnresolved(reservation, `Firecrawl HTTP ${res.status}`).catch(() => {});
+    }
     const text = await res.text().catch(() => "");
     const msg = errorMessage(text, res.status);
     if (res.status === 402) throw new FirecrawlCreditsError(`Firecrawl credits exhausted (${msg}). Wait for the monthly renewal or upgrade the plan.`);
@@ -210,7 +254,9 @@ export const scrapePage: ScrapeFn = async (url, opts = {}) => {
     removeBase64Images: true,
     storeInCache: true,
   };
-  const r = await request<ScrapeResponse>("/v2/scrape", body, { signal: opts.signal, timeoutMs });
+  // A page that was fetched costs one credit; one Firecrawl could not fetch at all costs none.
+  const fetchedOf = (a: ScrapeResponse) => Boolean(a.data?.rawHtml || a.data?.markdown) || typeof a.data?.metadata?.statusCode === "number";
+  const r = await request<ScrapeResponse>("/v2/scrape", body, { signal: opts.signal, timeoutMs, charge: { max: 1, actual: (a) => (fetchedOf(a) ? 1 : 0) } });
   const d = r.data ?? {};
   const meta = d.metadata ?? {};
   const statusCode = typeof meta.statusCode === "number" ? meta.statusCode : null;
@@ -241,7 +287,7 @@ export const mapSite: MapFn = async (url, opts = {}) => {
   const r = await request<{ success: boolean; links?: ({ url: string; title?: string } | string)[] }>(
     "/v2/map",
     { url, limit: opts.limit ?? 300, sitemap: "include", includeSubdomains: false, ignoreQueryParameters: true, timeout: 30_000, ...(opts.search ? { search: opts.search } : {}) },
-    { signal: opts.signal, timeoutMs: 30_000 },
+    { signal: opts.signal, timeoutMs: 30_000, charge: { max: 1, actual: () => 1 } },
   );
   const links = (r.links ?? []).map((l) => (typeof l === "string" ? { url: l, title: null } : { url: l.url, title: l.title ?? null })).filter((l) => typeof l.url === "string");
   return { links, credits: 1 };

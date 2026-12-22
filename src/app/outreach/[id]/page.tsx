@@ -131,7 +131,7 @@ export default async function ReviewEmailPage({ params, searchParams }: { params
               <EmailFields subject={draft.subject ?? ""} body={draft.body} readOnly={!editable} minWords={minWords} maxWords={maxWords} suggestAction={draft.step === 0 ? suggestSubjectsAction : undefined} suggestions={ideas?.options ?? []} canSuggest={cfg.ai.enabled} />
               <div>
                 <div className="label">
-                  Your signature <span className="font-normal text-ink-faint">added under the email automatically{settings.senderName ? "" : "; add your name and address"} · <Link href={settingsHref("sender")}>change it</Link></span>
+                  Your signature <span className="font-normal text-ink-faint">added under the email automatically{settings.senderName ? "" : "; add your name"} · <Link href={settingsHref("sender")}>change it</Link></span>
                 </div>
                 <pre className="letter-text font-sans text-ink-muted whitespace-pre-wrap rounded-[var(--radius-sm)] bg-surface-2 border border-line px-3 py-2.5">{signatureBlock(settings, draft.step)}</pre>
               </div>

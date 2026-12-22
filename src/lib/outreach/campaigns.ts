@@ -5,7 +5,7 @@
  * can be seen together afterwards. A batch of another workspace is "not found".
  */
 import { and, desc, eq } from "drizzle-orm";
-import { getDb } from "@/db/client";
+import { getDb, firstRow } from "@/db/client";
 import { campaigns } from "@/db/schema";
 import { newId, nowIso } from "@/lib/ids";
 import { workspaceId } from "@/lib/workspace";
@@ -20,21 +20,21 @@ export function campaignName(d = new Date()): string {
 export async function openCampaign(): Promise<Campaign> {
   const db = await getDb();
   const ws = await workspaceId();
-  const existing = await db.select().from(campaigns).where(and(eq(campaigns.workspaceId, ws), eq(campaigns.status, "open"))).orderBy(desc(campaigns.createdAt)).limit(1).get();
+  const existing = await db.select().from(campaigns).where(and(eq(campaigns.workspaceId, ws), eq(campaigns.status, "open"))).orderBy(desc(campaigns.createdAt)).limit(1).then(firstRow);
   if (existing) return existing;
   const id = newId();
-  await db.insert(campaigns).values({ id, workspaceId: ws, name: campaignName(), status: "open", createdAt: nowIso() }).run();
-  return (await db.select().from(campaigns).where(eq(campaigns.id, id)).get())!;
+  await db.insert(campaigns).values({ id, workspaceId: ws, name: campaignName(), status: "open", createdAt: nowIso() });
+  return (await db.select().from(campaigns).where(eq(campaigns.id, id)).then(firstRow))!;
 }
 
 /** A batch by id, when it belongs to the acting workspace. */
 export async function campaignInWorkspace(campaignId: string | null): Promise<Campaign | null> {
   if (!campaignId) return null;
   const db = await getDb();
-  return (await db.select().from(campaigns).where(and(eq(campaigns.id, campaignId), eq(campaigns.workspaceId, await workspaceId()))).get()) ?? null;
+  return (await db.select().from(campaigns).where(and(eq(campaigns.id, campaignId), eq(campaigns.workspaceId, await workspaceId()))).then(firstRow)) ?? null;
 }
 
 export async function listCampaigns(limit = 30) {
   const db = await getDb();
-  return db.select().from(campaigns).where(eq(campaigns.workspaceId, await workspaceId())).orderBy(desc(campaigns.createdAt)).limit(limit).all();
+  return db.select().from(campaigns).where(eq(campaigns.workspaceId, await workspaceId())).orderBy(desc(campaigns.createdAt)).limit(limit);
 }

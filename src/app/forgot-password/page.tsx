@@ -4,12 +4,15 @@ import { requestResetAction } from "@/app/auth-actions";
 import { AuthFrame, FormError } from "@/components/auth-frame";
 import { accountEmailsOn } from "@/lib/auth/reset";
 import { operator } from "@/lib/legal";
+import { formMemory } from "../form-memory";
 
 export const metadata: Metadata = { title: "Forgot your password?" };
 
 /** Asks for the account's address and sends it a link to choose a new password. The answer is the same whether or not the address has an account. */
-export default async function ForgotPasswordPage({ searchParams }: { searchParams: Promise<{ sent?: string; email?: string; error?: string }> }) {
+export default async function ForgotPasswordPage({ searchParams }: { searchParams: Promise<{ sent?: string; error?: string }> }) {
   const sp = await searchParams;
+  // The address comes from a cookie of this browser (what was typed here or on the sign-in page), never from the page's address.
+  const typed = await formMemory();
   const back = (
     <>
       Remembered it? <Link href="/login">Sign in</Link>
@@ -37,7 +40,7 @@ export default async function ForgotPasswordPage({ searchParams }: { searchParam
     return (
       <AuthFrame title="Check your email" lead="A link is on its way." footer={back}>
         <p className="text-[0.95rem] text-ink-muted">
-          If <strong className="text-ink">{sp.email}</strong> has an account with a password, we have sent it a link to choose a new one. It works for one hour.
+          If <strong className="text-ink">{typed.email || "that address"}</strong> has an account with a password, we have sent it a link to choose a new one. It works for one hour.
         </p>
         <p className="text-[0.95rem] text-ink-muted mt-3">Nothing after a few minutes? Look in the spam folder, or check that it is the address you signed up with. If you signed up with Google or Microsoft, use that button instead.</p>
         <Link href="/forgot-password" className="btn w-full mt-6">
@@ -54,7 +57,7 @@ export default async function ForgotPasswordPage({ searchParams }: { searchParam
           <label className="label" htmlFor="email">
             Email
           </label>
-          <input className="input" id="email" name="email" type="email" autoComplete="email" required defaultValue={sp.email ?? ""} autoFocus />
+          <input className="input" id="email" name="email" type="email" autoComplete="email" required defaultValue={typed.email} autoFocus />
         </div>
         <button className="btn btn-primary btn-lg w-full">Send me the link</button>
       </form>
