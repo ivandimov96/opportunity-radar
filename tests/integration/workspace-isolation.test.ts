@@ -124,9 +124,10 @@ describe("workspace isolation", () => {
     expect((await runInWorkspace(B, () => getBusinessDetail(inB.id)))?.prospect?.stage).toBe("qualified");
     expect((await runInWorkspace(A, () => getBusinessDetail(inA.id)))?.prospect?.stage).toBe("discovered");
 
-    // Searching again inside a workspace recognises its own copy by its listing: each workspace has its own link to it.
+    // Searching again inside a workspace recognises its own copies by their listings and leaves them out: a
+    // search never brings back what the workspace already has. Each workspace has its own link to its copy.
     const again = await runInWorkspace(B, async () => runDiscovery(db, b.search, mapSource()));
-    expect(again.stats).toMatchObject({ created: 0, merged: 2 });
+    expect(again.stats).toMatchObject({ created: 0, merged: 0, skippedKnown: 2 });
     expect(await ownerDb().select().from(businesses)).toHaveLength(4);
     expect((await ownerDb().select().from(businessSources).where(eq(businessSources.providerId, "place-fern"))).map((s) => s.businessId).sort()).toEqual([inA.id, inB.id].sort());
   });
