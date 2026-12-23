@@ -1567,3 +1567,25 @@ What was measured, on very few businesses:
 Decided: research defaults to the small model (`AI_INVESTIGATE_MODEL` overrides it). The writer's target
 is 50 to 65 words; the refusal stays at 45 and 75. Prices are not set until the share of businesses that
 can be written to is measured in more than one trade.
+
+## D88. An idea-first flow beside the classic one (2026-12-23)
+
+The brief `docs/Opportunity-Radar-Redesign-Claude-Code.md` asks that a seller decide "would I put my name on
+this idea?" before an email is paid for. Built as a second way of working, per workspace, behind
+`settings.flow` (record: `docs/REDESIGN.md`).
+
+Decided:
+- A switch per workspace, default "classic", set only by the product. Not a setting a customer saves.
+- In the idea-first flow nothing paid starts without a confirmed, bounded run. The automatic paths (research,
+  writing, follow-ups, searching and sending on their own) do not run for such a workspace, whatever its
+  older settings say. Why: on 2026-12-22 a restarted worker researched and wrote for three businesses nobody
+  had asked for.
+- The model proposes ideas; fixed rules in code decide what is shown, watched or passed. A model's score of
+  its own idea is never the evidence.
+- Length and shape of an email are advice in this flow; the 45 to 75 word refusal stays for the classic flow.
+- An edit takes readiness and approval away until the exact new text is checked, and a person cannot approve
+  through a factual block. In the classic flow both remain possible, as before.
+- A missing address is "fit unknown", stored apart from every judgement of fit.
+
+Not decided: the rollout, the numbers in `src/lib/ideas/policy.ts` (hypotheses of a pilot), and prices.
+Not proven: none of the new prompts has met a real model.

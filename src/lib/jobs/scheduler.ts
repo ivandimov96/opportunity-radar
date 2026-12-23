@@ -13,6 +13,7 @@
  * It looks across all workspaces (the budgets are still shared) and queues each job as
  * the workspace of the business it is for, so the handler runs where the business lives.
  */
+import { isIdeas } from "@/lib/flow";
 import { and, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql } from "drizzle-orm";
 import { getDb, firstRow } from "@/db/client";
 import { FIRST_WORKSPACE_ID, businesses, inboundEmails, investigations, jobs, outreachDrafts, prospects } from "@/db/schema";
@@ -104,6 +105,14 @@ async function scheduleWorkspace(ws: string, hasMailbox: boolean, now: Date, out
       await setState("mail.syncQueued", { at: now.toISOString() });
       out.sync = true;
     })();
+  }
+
+  // The idea-first flow (src/lib/flow.ts): nothing paid and nothing sent starts on its own for such a workspace,
+  // whatever its older settings say. The inbox is still read, next actions are still planned (both free), and
+  // a follow-up that has come due shows up as something to do, for the seller to ask for.
+  if (isIdeas(settings)) {
+    await planFollowUps(now).catch((err) => console.warn("[scheduler] follow-up planning failed", err));
+    return;
   }
 
   if (cfg.ai.enabled) {

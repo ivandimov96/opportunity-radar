@@ -12,7 +12,11 @@ import { verdictLabel } from "@/lib/pipeline/stages";
 import { settingsHref } from "@/lib/settings-nav";
 import { lengthFor } from "@/lib/outreach/validate";
 import { STEP, stepLabel, stepNoun } from "@/lib/outreach/steps";
-import { suggestSubjectsAction, draftStatusAction, generateDraftAction, markDraftSentAction, retryFailedAction, saveDraftAction, setBusinessEmailAction } from "@/app/actions";
+import { checkDraftAction, suggestSubjectsAction, draftStatusAction, generateDraftAction, markDraftSentAction, retryFailedAction, saveDraftAction, setBusinessEmailAction, writeIdeaEmailAction } from "@/app/actions";
+import { ideasFlow } from "@/lib/flow";
+import { emailCeilingUsd } from "@/lib/ideas/runs";
+import { writingBusy } from "@/lib/ideas/queries";
+import { AutoRefresh } from "@/components/auto-refresh";
 
 export const metadata = { title: "Review email" };
 
@@ -23,10 +27,17 @@ const REPLY_LABEL: Record<string, string> = { wants_meeting: "Wants a meeting", 
 export default async function ReviewEmailPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<{ ok?: string; error?: string }> }) {
   const { id } = await params;
   const sp = await searchParams;
+  // Asked BEFORE the email is read: a check that ends in between is then seen in the email itself, and one
+  // still going keeps the page refreshing. The other order could show an old email and never look again.
+  const checking = (await ideasFlow()) ? await writingBusy() : false;
   const d = await draftDetail(id);
   if (!d) notFound();
   const { draft, business: b, opportunity: opp, pack, settings } = d;
   const cfg = getConfig();
+  // The idea-first flow: an edit waits for "Check changes", and a rewrite is asked for by name and with its cost.
+  const ideasMode = await ideasFlow();
+  const unchecked = (draft.validation?.issues ?? []).some((i) => i.code === "unchecked");
+  const emailCost = ideasMode ? emailCeilingUsd() : null;
   // The mailbox as this workspace has it (only the first workspace has one for now).
   const box = await mailboxFor();
   const editable = ["needs_review", "ready", "approved", "excluded"].includes(draft.status);
@@ -137,7 +148,8 @@ export default async function ReviewEmailPage({ params, searchParams }: { params
               </div>
               {editable && (
                 <div className="flex flex-wrap items-center gap-2 pt-1">
-                  {draft.status !== "excluded" && draft.status !== "approved" && !recipientBlocked && (
+                  {ideasMode && blocks.length > 0 && draft.status !== "excluded" && <span className="text-sm text-warn">Held: it cannot be approved until what is listed beside it is settled.</span>}
+                  {draft.status !== "excluded" && draft.status !== "approved" && !recipientBlocked && !(ideasMode && blocks.length > 0) && (
                     <>
                       <button className="btn btn-primary" name="then" value={d.next ? "approve_next" : "approve"}>
                         <Icon name="check" /> {blocks.length ? "Approve anyway" : "Approve"}
@@ -184,7 +196,54 @@ export default async function ReviewEmailPage({ params, searchParams }: { params
             )}
           </Card>
 
-          {editable && cfg.ai.enabled && !isAnswer && (
+          <AutoRefresh active={checking} label="Checking" />
+          {ideasMode && editable && unchecked && (
+            <Callout tone="warn" title="Edited since the last check" action={
+              <form action={checkDraftAction}>
+                <input type="hidden" name="draftId" value={draft.id} />
+                <button className="btn btn-primary" disabled={!cfg.ai.enabled}>Check changes</button>
+              </form>
+            }>
+              What the email says has not been verified since you changed it, so it cannot be approved yet. Checking reads the text exactly as it is now{emailCost !== null ? ` and costs at most $${(emailCost / 2).toFixed(2)}` : ""}. Edit again and the check starts over.
+            </Callout>
+          )}
+
+          {ideasMode && editable && !isAnswer && (
+            <Card title="Three ways to change it" description="Each does one thing, and says what it costs.">
+              <ul className="space-y-4">
+                <li>
+                  <div className="font-semibold text-sm">Edit</div>
+                  <p className="text-sm text-ink-muted">Write in the email above yourself. Free. After saving, use “Check changes” before approving.</p>
+                </li>
+                <li>
+                  <div className="font-semibold text-sm">Rewrite</div>
+                  <p className="text-sm text-ink-muted mb-2">The same idea in other words. The current text is kept in the history.</p>
+                  {draft.opportunityId ? (
+                    <form action={writeIdeaEmailAction} className="flex flex-wrap gap-2 items-start">
+                      <input type="hidden" name="opportunityId" value={draft.opportunityId} />
+                      <input type="hidden" name="step" value={draft.step} />
+                      <input type="hidden" name="returnTo" value={`/ideas?b=${b.id}`} />
+                      <label className="sr-only" htmlFor="rewrite-note">What should be different</label>
+                      <input id="rewrite-note" className="input flex-1 min-w-[220px]" name="feedback" placeholder="e.g. shorter, less formal, lead with the example" maxLength={300} />
+                      <button className="btn" disabled={emailCost === null}>
+                        <Icon name="refresh" /> Rewrite{emailCost !== null ? ` (at most $${emailCost.toFixed(2)})` : ""}
+                      </button>
+                    </form>
+                  ) : (
+                    <p className="text-sm text-ink-faint">The idea this email was written for is no longer on record.</p>
+                  )}
+                </li>
+                <li>
+                  <div className="font-semibold text-sm">Different idea</div>
+                  <p className="text-sm text-ink-muted">
+                    Go back to the evidence and choose again: <Link href={`/ideas?b=${b.id}`}>the ideas for {b.name}</Link>. This email is withdrawn when you choose another.
+                  </p>
+                </li>
+              </ul>
+            </Card>
+          )}
+
+          {!ideasMode && editable && cfg.ai.enabled && !isAnswer && (
             <Card title="Not happy with it?" description="Have it written again. Say what to change, or leave the note empty for a fresh attempt.">
               <form action={generateDraftAction} className="flex flex-wrap gap-2 items-start">
                 <input type="hidden" name="businessId" value={b.id} />

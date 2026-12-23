@@ -12,6 +12,9 @@ import { listTodo } from "@/lib/pipeline/todo";
 import { dueTag } from "@/lib/due";
 import { completeNextActionAction } from "@/app/actions";
 import Link from "next/link";
+import { ideasFlow } from "@/lib/flow";
+import { todayItems } from "@/lib/ideas/queries";
+import { Today } from "@/components/today";
 import { Landing } from "@/components/landing";
 import { currentUser } from "@/lib/auth";
 import { AutoRefresh } from "@/components/auto-refresh";
@@ -51,6 +54,14 @@ const share = (part: number, whole: number) => (whole > 0 ? `${Math.round((part 
 
 export default async function DashboardPage({ searchParams }: { searchParams: Promise<{ range?: string; from?: string; to?: string }> }) {
   if (!(await currentUser())) return <Landing />;
+  // The idea-first flow has its own first screen: what is waiting, replies and commitments first.
+  if (await ideasFlow()) {
+    await planFollowUps();
+    const s = await getSettings();
+    const h = new Date().getHours();
+    const first = s.senderName.trim().split(/\s+/)[0] || "";
+    return <Today items={await todayItems()} greeting={`${h < 12 ? "Good morning" : h < 18 ? "Good afternoon" : "Good evening"}${first ? `, ${first}` : ""}`} />;
+  }
   const cfg = getConfig();
   // The period: the last 7 days unless the URL says otherwise (see src/lib/date-range.ts).
   const range = resolveRange(await searchParams);

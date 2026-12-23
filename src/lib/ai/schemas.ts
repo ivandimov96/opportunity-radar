@@ -10,7 +10,10 @@ import { FACT_KEYS } from "@/lib/profile/fields";
 const Rating = z.number().describe("An integer from 1 (lowest) to 5 (highest).");
 
 export const FactOutput = z.object({
-  key: z.enum(FACT_KEYS as [string, ...string[]]),
+  // A plain string on purpose, with the allowed keys said in words: a model that names a field outside the list
+  // (it happened live on 2026-12-23) must cost one fact, not the whole paid answer. The key is checked in code
+  // right after the call (`validateInvestigation`: an unknown field is rejected and counted).
+  key: z.string().describe(`The profile field this fact is for. Exactly one of: ${FACT_KEYS.join(", ")}.`),
   status: z.enum(["verified", "not_found"]).describe("verified = the pages state it (give the quote); not_found = you looked and the pages do not establish it."),
   value: z.string().describe("The fact as a short value. Empty string when not_found."),
   evidence_quote: z.string().describe("Verbatim quote copied exactly from the page text (max ~250 chars). Empty when not_found."),

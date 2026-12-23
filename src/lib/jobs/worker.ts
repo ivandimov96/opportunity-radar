@@ -18,6 +18,7 @@ const HANDLERS: Record<JobType, (job: JobRow, progress: ProgressFn, signal: Abor
   send_email: handleSendEmail,
   sync_mailbox: handleSyncMailbox,
   process_reply: handleProcessReply,
+  check_draft: async (job, progress, signal) => (await import("@/lib/ideas/drafts")).handleCheckDraft(job, progress, signal),
 };
 
 
@@ -99,7 +100,7 @@ async function runJobHere(job: JobRow) {
 }
 
 /** Upper bound per job type; a hung external call must not hold a worker slot forever. */
-export const JOB_TIMEOUT_MS: Record<string, number> = { discover_search: 20 * 60_000, investigate_business: 10 * 60_000, generate_outreach: 6 * 60_000, send_email: 2 * 60_000, sync_mailbox: 5 * 60_000, process_reply: 3 * 60_000 };
+export const JOB_TIMEOUT_MS: Record<string, number> = { discover_search: 20 * 60_000, investigate_business: 10 * 60_000, generate_outreach: 6 * 60_000, send_email: 2 * 60_000, sync_mailbox: 5 * 60_000, process_reply: 3 * 60_000, check_draft: 3 * 60_000 };
 export class JobTimeoutError extends Error {}
 
 /** Message plus the cause chain (database driver errors hide the real reason in `cause`). */

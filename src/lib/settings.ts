@@ -190,6 +190,12 @@ export interface AppSettings {
    * passed goes out on its own once it has waited `holdHours` without being excluded. "auto": it goes out at the next run.
    */
   sendMode: SendMode;
+  /**
+   * Which way of working this workspace is on: "classic" (research writes emails on its own) or "ideas" (the
+   * idea-first flow of docs/REDESIGN.md: nothing paid starts without a confirmed, bounded scope). A rollout
+   * switch, set by the product (`setFlow`), never by a form.
+   */
+  flow: Flow;
   holdHours: number;
   /** Answers to replies that need no decision (a meeting link, a polite "noted") are written and sent the same way. */
   autoAnswer: boolean;
@@ -225,6 +231,8 @@ export interface AppSettings {
   monthlyAiBudgetUsd: number | null;
 }
 
+export const FLOWS = ["classic", "ideas"] as const;
+export type Flow = (typeof FLOWS)[number];
 export const SEND_MODES = ["manual", "hold", "auto"] as const;
 export type SendMode = (typeof SEND_MODES)[number];
 
@@ -296,6 +304,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   followUpCount: 2,
   recontactDays: 90,
   sendMode: "manual",
+  flow: "classic",
   holdHours: 4,
   autoAnswer: false,
   replyRules: null,
@@ -326,7 +335,7 @@ export async function getSettings(): Promise<AppSettings> {
     const def = DEFAULT_SETTINGS[key];
     const v = r.value;
     // A stored value of the wrong type (a hand-edited row) falls back to the default.
-    const ok = key === "replyRules" ? parseReplyRules(v) !== null : key === "monthlyAiBudgetUsd" ? v === null || typeof v === "number" : key === "sendMode" ? SEND_MODES.includes(v as SendMode) : v !== null && typeof v === typeof def && Array.isArray(v) === Array.isArray(def);
+    const ok = key === "replyRules" ? parseReplyRules(v) !== null : key === "monthlyAiBudgetUsd" ? v === null || typeof v === "number" : key === "sendMode" ? SEND_MODES.includes(v as SendMode) : key === "flow" ? FLOWS.includes(v as Flow) : v !== null && typeof v === typeof def && Array.isArray(v) === Array.isArray(def);
     if (ok) out[key] = key === "searchTargets" ? parseSearchTargets(v) : key === "replyRules" ? parseReplyRules(v) : key === "targetPlaces" ? parseTargetPlaces(v) : key === "offers" ? parseOffers(v) : v;
   }
   return out as unknown as AppSettings;
@@ -380,6 +389,9 @@ export async function saveSettings(patch: Partial<Record<keyof AppSettings, unkn
         break;
       case "sendMode":
         clean[key] = SEND_MODES.includes(v as SendMode) ? v : DEFAULT_SETTINGS.sendMode;
+        break;
+      case "flow":
+        // Not a setting a person saves: the rollout is the product's (setFlow below). A form that names it changes nothing.
         break;
       case "searchTargets":
         clean[key] = parseSearchTargets(v);
@@ -459,6 +471,18 @@ export async function saveSettings(patch: Partial<Record<keyof AppSettings, unkn
     else await authorizeAutomatic(actor, saved.sendMode, saved.dailySendCap);
   }
   return saved;
+}
+
+/**
+ * Puts the acting workspace on a flow. The one way the rollout switch is set: by the product's operator
+ * (a script, the isolated demo, a test), never by a customer's form. Going back to "classic" is always
+ * possible; what the idea-first flow wrote stays out of the classic automation (src/lib/flow.ts).
+ */
+export async function setFlow(flow: Flow): Promise<void> {
+  if (!FLOWS.includes(flow)) throw new Error(`Unknown flow: ${String(flow)}`);
+  const db = await getDb();
+  const ws = await workspaceId();
+  await db.insert(settingsTable).values({ workspaceId: ws, key: "flow", value: flow, updatedAt: nowIso() }).onConflictDoUpdate({ target: [settingsTable.workspaceId, settingsTable.key], set: { value: flow, updatedAt: nowIso() } });
 }
 
 /**

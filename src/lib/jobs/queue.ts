@@ -13,7 +13,7 @@ import { newId, nowIso } from "@/lib/ids";
 import { payloadFor } from "./contracts";
 import { workspaceId } from "@/lib/workspace";
 
-export type JobType = "discover_search" | "investigate_business" | "generate_outreach" | "send_email" | "sync_mailbox" | "process_reply";
+export type JobType = "discover_search" | "investigate_business" | "generate_outreach" | "send_email" | "sync_mailbox" | "process_reply" | "check_draft";
 export type JobRow = typeof jobs.$inferSelect;
 
 /**

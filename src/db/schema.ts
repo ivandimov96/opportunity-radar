@@ -7,6 +7,7 @@
  * hand-reviewed migration drizzle/pg/0001_roles_and_rls.sql, written by scripts/migration/gen-pg-rls.py.
  * The SQLite schema this replaced is kept for reference in drizzle/legacy-sqlite/.
  */
+import type { Assessment, IdeaData } from "@/lib/ideas/types";
 import { sql } from "drizzle-orm";
 import { boolean, customType, doublePrecision as real, index, integer, numeric, pgTable, primaryKey, text, uniqueIndex } from "drizzle-orm/pg-core";
 
@@ -79,6 +80,60 @@ export const offerVersions = pgTable(
     createdAt: instant("created_at").notNull().default(now()),
   },
   (t) => [uniqueIndex("offer_versions_ws_offer_digest_idx").on(t.workspaceId, t.offerId, t.digest)],
+);
+
+/**
+ * A bounded permission to spend: "one search, and research on at most five of what it finds". Written when a
+ * person confirms the preview; every paid step of the idea-first flow takes a place in one before it is
+ * queued and looks at it again before it spends. Cancelling it stops what has not started.
+ */
+export const runAuthorizations = pgTable(
+  "run_authorizations",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: text("workspace_id").notNull().default(currentWorkspace),
+    /** The person who confirmed it. */
+    actorUserId: text("actor_user_id").notNull(),
+    /** search_sample = a search and research on a few of its results; single = one business a person picked. */
+    kind: text("kind").notNull(),
+    searchId: text("search_id"),
+    offerVersionId: text("offer_version_id"),
+    /** How many businesses may be researched under it. */
+    maxResearch: integer("max_research").notNull(),
+    /** Places taken (queued or done). Never above maxResearch: the update that takes a place checks it. */
+    reserved: integer("reserved").notNull().default(0),
+    done: integer("done").notNull().default(0),
+    /** The ceilings shown in the preview, per provider: { searchCredits, crawlCredits, aiUsd }. */
+    ceilings: json<{ searchCredits: number; crawlCredits: number; aiUsd: number }>("ceilings").notNull(),
+    /** active | cancelled | finished */
+    status: text("status").notNull().default("active"),
+    policyVersion: text("policy_version").notNull(),
+    expiresAt: instant("expires_at").notNull(),
+    cancelledAt: instant("cancelled_at"),
+    createdAt: instant("created_at").notNull().default(now()),
+  },
+  (t) => [index("run_authorizations_ws_search_idx").on(t.workspaceId, t.searchId)],
+);
+
+/**
+ * What happened, once each: "found", "researched", "idea selected", "draft checked". The key is the logical
+ * event (run + business + offer + what), so a retry or a second click is the same row. No address, no
+ * email text, no URL: counts and ids only.
+ */
+export const funnelEvents = pgTable(
+  "funnel_events",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: text("workspace_id").notNull().default(currentWorkspace),
+    key: text("key").notNull(),
+    event: text("event").notNull(),
+    businessId: text("business_id"),
+    offerVersionId: text("offer_version_id"),
+    runId: text("run_id"),
+    meta: json<Record<string, string | number | boolean | null>>("meta"),
+    at: instant("at").notNull().default(now()),
+  },
+  (t) => [uniqueIndex("funnel_events_ws_key_idx").on(t.workspaceId, t.key), index("funnel_events_ws_event_idx").on(t.workspaceId, t.event, t.at)],
 );
 
 export const searches = pgTable("searches", {
@@ -323,6 +378,10 @@ export const investigations = pgTable(
     notes: json<string[]>("notes"),
     /** Version of the research prompt and output contract that produced this result. */
     promptVersion: text("prompt_version"),
+    /** The idea-first flow: fit, evidence, contact route, verification, permission and the recommendation, each on its own. */
+    assessment: json<Assessment>("assessment"),
+    /** The bounded run that paid for this research (run_authorizations). Null = started the earlier way. */
+    runId: text("run_id"),
   },
   (t) => [index("investigations_business_started_idx").on(t.businessId, t.startedAt)],
 );
@@ -484,6 +543,15 @@ export const opportunities = pgTable(
     /** existing | new_for_customers | internal (see SOLUTION_SCOPES); null on ideas from before this was recorded. */
     scope: text("scope"),
     promptVersion: text("prompt_version"),
+    /** The idea-first flow (src/lib/ideas): the version of the offer this idea is for. Null on earlier rows. */
+    offerVersionId: text("offer_version_id"),
+    /** What the business says, the example of the work, what is unknown, the rubric: see IdeaData. Null on earlier rows. */
+    idea: json<IdeaData>("idea"),
+    /** What the seller did with it: pending | selected | passed | watch. Null = from before this flow: never read as a decision. */
+    reviewStatus: text("review_status"),
+    /** Why it was passed on (a PASS_REASONS key) or a short note. */
+    reviewReason: text("review_reason"),
+    reviewedAt: instant("reviewed_at"),
     createdAt: instant("created_at").notNull().default(now()),
   },
   (t) => [index("opportunities_business_idx").on(t.businessId), index("opportunities_category_idx").on(t.category)],

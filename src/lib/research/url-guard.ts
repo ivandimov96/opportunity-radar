@@ -95,8 +95,18 @@ export async function resolvePublicAddress(hostname: string, lookup = dns.lookup
   return { address: pick.address, family: pick.family === 6 ? 6 : 4 };
 }
 
+let lookupForTests: typeof dns.lookup | null = null;
+/**
+ * Test hook: a stand-in for DNS, for a process whose websites are made up (the isolated demo of scripts/demo).
+ * Refused outside a test environment: in development and production the real lookup is the only one.
+ */
+export function _setLookupForTests(fn: typeof dns.lookup | null) {
+  if (fn && process.env.APP_ENV !== "test" && process.env.NODE_ENV !== "test") throw new Error("The address check can only be stood in for in a test environment (APP_ENV=test).");
+  lookupForTests = fn;
+}
+
 /** Shape and DNS checks in one call. Throws UrlBlockedError. */
-export async function assertPublicUrl(raw: string, lookup = dns.lookup): Promise<URL> {
+export async function assertPublicUrl(raw: string, lookup = lookupForTests ?? dns.lookup): Promise<URL> {
   const u = validateUrlShape(raw);
   await resolvePublicAddress(u.hostname, lookup);
   return u;
