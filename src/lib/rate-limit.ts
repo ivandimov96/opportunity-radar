@@ -31,9 +31,13 @@ const CONSUME = `
   on conflict (key) do update set
     count = case when r.window_start <= now() - make_interval(secs => $2) then 1 else least(r.count + 1, $3 + 1) end,
     window_start = case when r.window_start <= now() - make_interval(secs => $2) then now() else r.window_start end
-  returning count, ceil(extract(epoch from (window_start + make_interval(secs => $2) - now())))::int as left`;
+  returning count, least(ceil(extract(epoch from (window_start + make_interval(secs => $2) - now())))::int, $2::int) as left`;
 
-/** Counts one request against `key` and says whether it is within the rule. One statement: atomic. */
+/**
+ * Counts one request against `key` and says whether it is within the rule. One statement: atomic.
+ * `now()` is when each request's own transaction began, so of requests arriving together one may have begun
+ * a moment before the one that opened the window: the wait it is told is never longer than the window.
+ */
 export async function consumeWith(query: Query, key: string, rule: LimitRule): Promise<LimitAnswer> {
   const { rows } = await query(CONSUME, [key, rule.window, rule.max]);
   const allowed = Number(rows[0].count) <= rule.max;
