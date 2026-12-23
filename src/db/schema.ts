@@ -136,6 +136,60 @@ export const funnelEvents = pgTable(
   (t) => [uniqueIndex("funnel_events_ws_key_idx").on(t.workspaceId, t.key), index("funnel_events_ws_event_idx").on(t.workspaceId, t.event, t.at)],
 );
 
+/** One criterion's answer in a check: what was asked, what the seller wants, what the page showed. */
+export interface CheckAnswer {
+  id: string;
+  text: string;
+  weight: "must" | "should";
+  want: "yes" | "no";
+  answer: "yes" | "no" | "unknown";
+  /** The page's own words for a yes or no; null for unknown. */
+  quote: string | null;
+  /** The model answered, but its quote was not on the page: counted as unknown. */
+  quoteMissing?: boolean;
+}
+
+/**
+ * A business checked against a seller's criteria before any research (docs/proposals/search-investigation.md):
+ * where it was found, what one page showed for each criterion, the outcome the fixed rules gave, and what a
+ * person then said about it (`fits`, `isAlive`). It is not a business of the pipeline: nothing researches,
+ * writes to or sends to a row of this table. One row per batch, seller profile, source and website.
+ */
+export const candidateChecks = pgTable(
+  "candidate_checks",
+  {
+    id: text("id").primaryKey(),
+    workspaceId: text("workspace_id").notNull().default(currentWorkspace),
+    batch: text("batch").notNull(),
+    profileKey: text("profile_key").notNull(),
+    /** The seller the check was made for, in one sentence. */
+    seller: text("seller").notNull(),
+    /** maps | web */
+    source: text("source").notNull(),
+    foundBy: text("found_by").notNull(),
+    position: integer("position").notNull(),
+    name: text("name"),
+    domain: text("domain").notNull(),
+    url: text("url").notNull(),
+    alive: boolean("alive").notNull(),
+    aliveReason: text("alive_reason"),
+    /** match | unknown | reject | dead */
+    outcome: text("outcome").notNull(),
+    why: text("why").notNull(),
+    /** What the page says the business is, in one sentence. */
+    what: text("what"),
+    answers: json<CheckAnswer[]>("answers").notNull(),
+    credits: integer("credits").notNull().default(0),
+    costUsd: usd("cost_usd").notNull().default(0),
+    /** A person's own reading: yes | no; null = not looked at yet. */
+    fits: text("fits"),
+    isAlive: text("is_alive"),
+    labelledAt: instant("labelled_at"),
+    createdAt: instant("created_at").notNull().default(now()),
+  },
+  (t) => [uniqueIndex("candidate_checks_ws_unit_idx").on(t.workspaceId, t.batch, t.profileKey, t.source, t.domain)],
+);
+
 export const searches = pgTable("searches", {
   id: text("id").primaryKey(),
   workspaceId: text("workspace_id").notNull().default(currentWorkspace),
@@ -192,6 +246,16 @@ export type SearchStats = {
   releases?: Record<string, string>;
   /** Candidates saved as businesses by this run (auto-save) or later by the operator. */
   saved?: number;
+  /**
+   * How the search went about reaching the number asked for (set when it was asked to fill it): how many it
+   * wanted and got, the pages read against the most allowed, where it looked, and why it stopped.
+   */
+  fill?: { wanted: number; got: number; pagesRead: number; pageCeiling: number; places: string[]; stopped: "reached" | "exhausted" | "ceiling" | "budget" };
+  /**
+   * The fit check of the search, when it was asked for: how many websites were checked (against the most
+   * allowed), and what came of them. `key` names the criteria: the checks are kept under it.
+   */
+  fit?: { key: string; checked: number; ceiling: number; fit: number; unclear: number; rejected: number; unreadable: number };
   total: number;
   attribution: string[];
 };
@@ -219,6 +283,12 @@ export type SearchFilters = {
   autoSave?: boolean;
   /** Started by the app itself from the targets in Settings, not by the operator. */
   auto?: boolean;
+  /**
+   * Count only businesses that fit: each one is checked against the criteria on its website before it counts
+   * towards the number asked for (src/lib/discovery/screen.ts). `criteria` are the person's own lines.
+   */
+  fitCheck?: boolean;
+  criteria?: { text: string; must: boolean }[];
   /** Keep only listings with at least this many reviews / this rating (0 or absent = no limit). A listing without the figure does not pass a limit. */
   minReviews?: number;
   minRating?: number;

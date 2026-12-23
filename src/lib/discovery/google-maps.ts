@@ -24,7 +24,8 @@ import { getPlaybook, selectorsFor } from "@/lib/industries";
 import { resolveSearchArea } from "./area";
 import { haversineKm } from "./cells";
 import { cacheGet, cachePut, recordUsage, usageTotal } from "./usage";
-import type { BusinessCandidate, DiscoveryProvider, DiscoveryQuery, ProviderResult, ResolvedArea } from "./types";
+import { findPlace, loadPlaces } from "@/lib/geo/world";
+import type { BusinessCandidate, DiscoveryProvider, DiscoveryQuery, FillReport, ProviderResult, ResolvedArea } from "./types";
 import { ProviderError } from "./types";
 
 export const GOOGLE_MAPS_ATTRIBUTION = "Google Maps listings via Serper";
@@ -220,6 +221,26 @@ export async function fetchMapsPage(params: { q: string; ll: string; gl: string;
   return { page: stored, cached: false, fetchedAt };
 }
 
+/** A search asked to fill its number reads at most this many times the pages that number needs. */
+export const FILL_PAGE_FACTOR = 3;
+/** The towns looked at after the city itself: the nearest ones of some size. */
+const FILL_TOWNS = 4;
+const FILL_TOWNS_KM = 40;
+const FILL_TOWN_MIN_POPULATION = 20_000;
+
+/** The towns around a city, nearest first. */
+export function townsAround(country: string, region: string | null, city: string): { name: string; region: string | null }[] {
+  const centre = findPlace(country, region, city) ?? findPlace(country, null, city);
+  if (!centre) return [];
+  return loadPlaces()
+    .filter((p) => p.country === centre.country && p !== centre && p.population >= FILL_TOWN_MIN_POPULATION)
+    .map((p) => ({ p, d: haversineKm(centre.lat, centre.lon, p.lat, p.lon) }))
+    .filter(({ d }) => d <= FILL_TOWNS_KM)
+    .sort((a, b) => a.d - b.d)
+    .slice(0, FILL_TOWNS)
+    .map(({ p }) => ({ name: p.name, region: p.region ?? null }));
+}
+
 export const googleMapsProvider: DiscoveryProvider = {
   key: "google_maps",
   label: "Google Maps",
@@ -233,7 +254,6 @@ export const googleMapsProvider: DiscoveryProvider = {
     const queries = googleQueriesFor(q);
     if (!queries.length) throw new ProviderError(`No Google Maps query for ${getPlaybook(q.industry).label}; enter the category to look for`, "google_maps");
     const area = q.area ?? (await resolveSearchArea(q, opts?.signal, { offline: true }));
-    const ll = mapPosition(area);
     const gl = q.country.toLowerCase();
     const hl = "en";
     const wholeCity = !q.radiusKm || q.areaMode !== "radius";
@@ -244,57 +264,88 @@ export const googleMapsProvider: DiscoveryProvider = {
     let outside = 0;
     let offName = 0;
     let budgetStop: string | null = null;
-    const radiusKm = area.radiusKm;
-    const center = area.center;
-    // Search credits do not renew: read only as many pages as the number of businesses asked for needs.
-    const pages = pagesForResults(q.maxResults, cfg.SERPER_MAX_PAGES, PAGE_SIZE);
-    outer: for (const base of queries) {
-      const text = wholeCity && q.city ? `${base} in ${q.city}${q.region ? `, ${q.region}` : ""}` : base;
-      for (let page = 1; page <= pages; page++) {
-        opts?.signal?.throwIfAborted();
-        opts?.onProgress?.(`Google Maps: "${text}" page ${page}`);
-        let fetched: MapsPageFetch;
+    // Search credits do not renew: read only as many pages as the number of businesses asked for needs. When
+    // the engine asks for the number to be filled, reading goes on (further pages, then the towns around)
+    // until enough pass its filters, but never beyond three times the pages that number needs.
+    const fill = opts?.enough ?? null;
+    const needed = pagesForResults(q.maxResults, Number.MAX_SAFE_INTEGER, PAGE_SIZE);
+    const perQuery = fill ? cfg.SERPER_MAX_PAGES : pagesForResults(q.maxResults, cfg.SERPER_MAX_PAGES, PAGE_SIZE);
+    const pageCeiling = fill ? needed * FILL_PAGE_FACTOR : Number.MAX_SAFE_INTEGER;
+    // The towns around are looked at only for a whole-city search: a distance the person set is kept to.
+    const places: { area: ResolvedArea; city: string | null; region: string | null }[] = [{ area, city: q.city ?? null, region: q.region ?? null }];
+    if (fill && wholeCity && q.city) {
+      for (const town of townsAround(q.country, q.region ?? null, q.city)) {
         try {
-          fetched = await fetchMapsPage({ q: text, ll, gl, hl, page }, opts?.signal);
-        } catch (err) {
-          // Budget exhausted mid-search: keep what was collected, say so, stop.
-          if (err instanceof ProviderError && /credit budget/.test(err.message) && seen.size) {
-            budgetStop = err.message;
+          places.push({ area: await resolveSearchArea({ ...q, city: town.name, region: town.region ?? q.region, lat: null, lng: null, area: undefined }, opts?.signal, { offline: true }), city: town.name, region: town.region ?? q.region ?? null });
+        } catch {
+          // A town the place list cannot locate is left out.
+        }
+      }
+    }
+    const looked: string[] = [];
+    let stopped: FillReport["stopped"] = "exhausted";
+    outer: for (const place of places) {
+      const ll = mapPosition(place.area);
+      const radiusKm = place.area.radiusKm;
+      const center = place.area.center;
+      if (place.city) looked.push(place.city);
+      for (const base of queries) {
+        const text = wholeCity && place.city ? `${base} in ${place.city}${place.region ? `, ${place.region}` : ""}` : base;
+        for (let page = 1; page <= perQuery; page++) {
+          opts?.signal?.throwIfAborted();
+          if (pagesFetched + pagesCached >= pageCeiling) {
+            stopped = "ceiling";
             break outer;
           }
-          throw err;
+          opts?.onProgress?.(`Google Maps: "${text}" page ${page}`);
+          let fetched: MapsPageFetch;
+          try {
+            fetched = await fetchMapsPage({ q: text, ll, gl, hl, page }, opts?.signal);
+          } catch (err) {
+            // Budget exhausted mid-search: keep what was collected, say so, stop.
+            if (err instanceof ProviderError && /credit budget/.test(err.message) && seen.size) {
+              budgetStop = err.message;
+              stopped = "budget";
+              break outer;
+            }
+            throw err;
+          }
+          if (fetched.cached) pagesCached++;
+          else pagesFetched++;
+          const results = fetched.page.places ?? [];
+          let fresh = 0;
+          for (const r of results) {
+            const c = resultToCandidate(r, { city: place.city, region: place.region, country: q.country }, base, fetched.fetchedAt);
+            if (!c) continue;
+            if (radiusKm && center && c.lat != null && c.lng != null && haversineKm(center.lat, center.lon, c.lat, c.lng) > radiusKm * 1.15) {
+              outside++;
+              continue;
+            }
+            if (kw && !c.name.toLowerCase().includes(kw)) {
+              // The keyword is part of the query (Google ranks by it) and, as the form says, a filter on the name.
+              offName++;
+              continue;
+            }
+            if (!seen.has(c.providerId)) {
+              seen.set(c.providerId, c);
+              fresh++;
+            }
+          }
+          if (fill && (await fill([...seen.values()]))) {
+            stopped = "reached";
+            break outer;
+          }
+          // A short page means Google has no more; a page with nothing new means paging has looped.
+          if (results.length < PAGE_SIZE || fresh === 0) break;
         }
-        if (fetched.cached) pagesCached++;
-        else pagesFetched++;
-        const results = fetched.page.places ?? [];
-        let fresh = 0;
-        for (const r of results) {
-          const c = resultToCandidate(r, { city: q.city, region: q.region, country: q.country }, base, fetched.fetchedAt);
-          if (!c) continue;
-          if (radiusKm && center && c.lat != null && c.lng != null && haversineKm(center.lat, center.lon, c.lat, c.lng) > radiusKm * 1.15) {
-            outside++;
-            continue;
-          }
-          if (kw && !c.name.toLowerCase().includes(kw)) {
-            // The keyword is part of the query (Google ranks by it) and, as the form says, a filter on the name.
-            offName++;
-            continue;
-          }
-          if (!seen.has(c.providerId)) {
-            seen.set(c.providerId, c);
-            fresh++;
-          }
-        }
-        // A short page means Google has no more; a page with nothing new means paging has looped.
-        if (results.length < PAGE_SIZE || fresh === 0) break;
       }
     }
     const used = await usageTotal("serper");
-    notes.push(`${seen.size} listing(s) in ${area.label} from ${queries.length} quer${queries.length === 1 ? "y" : "ies"}: ${pagesFetched} page(s) fetched, ${pagesCached} from the local cache${outside ? `, ${outside} outside the search radius dropped` : ""}${offName ? `, ${offName} without "${kw}" in the name dropped` : ""}`);
+    notes.push(`${seen.size} listing(s) in ${looked.length > 1 ? looked.join(", ") : area.label} from ${queries.length} quer${queries.length === 1 ? "y" : "ies"}: ${pagesFetched} page(s) fetched, ${pagesCached} from the local cache${outside ? `, ${outside} outside the search radius dropped` : ""}${offName ? `, ${offName} without "${kw}" in the name dropped` : ""}`);
     notes.push(`Serper credits used: ${used} of ${cfg.SERPER_CREDIT_BUDGET}`);
     if (budgetStop) notes.push(`Stopped early: ${budgetStop}`);
     const closed = [...seen.values()].filter((c) => c.operatingStatus === "closed").length;
     if (closed) notes.push(`${closed} marked closed by Google`);
-    return { provider: "google_maps", candidates: [...seen.values()], attribution: GOOGLE_MAPS_ATTRIBUTION, notes, area: area.label, cached: pagesFetched === 0 && pagesCached > 0 ? "all" : pagesCached > 0 ? "some" : "none", release: null };
+    return { provider: "google_maps", candidates: [...seen.values()], attribution: GOOGLE_MAPS_ATTRIBUTION, notes, area: area.label, cached: pagesFetched === 0 && pagesCached > 0 ? "all" : pagesCached > 0 ? "some" : "none", release: null, ...(fill ? { fill: { pagesRead: pagesFetched + pagesCached, pageCeiling, places: looked, stopped } } : {}) };
   },
 };

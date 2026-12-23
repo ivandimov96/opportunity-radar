@@ -105,6 +105,31 @@ export default async function SearchDetail({ params, searchParams }: { params: P
           <Callout tone="bad" title="Search failed">{search.error ?? "No source answered."}</Callout>
         </div>
       )}
+      {search.status === "done" && st?.fit && (
+        <div className="mb-4">
+          <Callout tone={st.fit.fit >= search.maxResults ? "ok" : "warn"} title={`${Math.min(st.fit.fit, search.maxResults)} of ${search.maxResults} that fit`} action={<Link href={`/searches/check?seller=${st.fit.key}`} className="btn btn-sm">See every check</Link>}>
+            {st.fit.checked} website{st.fit.checked === 1 ? "" : "s"} checked: {st.fit.fit} fit, {st.fit.unclear} not enough to tell, {st.fit.rejected} do not fit, {st.fit.unreadable} not readable.
+            {st.fit.fit < search.maxResults ? (st.fit.checked >= st.fit.ceiling ? ` The search stopped at ${st.fit.ceiling} checks, the most a search of this size makes.` : " There was nothing more to check in this area.") : ""}
+          </Callout>
+        </div>
+      )}
+      {search.status === "done" && st?.fill && !st.fit && (
+        <div className="mb-4">
+          {st.fill.stopped === "reached" ? (
+            <Callout tone="ok" title={`${st.fill.got} of ${st.fill.wanted} found`}>
+              {st.fill.places.length > 1 ? `Looked in ${st.fill.places.join(", ")}.` : null}
+            </Callout>
+          ) : (
+            <Callout tone="warn" title={`${st.fill.got} of ${st.fill.wanted} found`}>
+              {st.fill.stopped === "exhausted"
+                ? `There are no more to find in ${st.fill.places.join(", ") || "this area"} with these filters.`
+                : st.fill.stopped === "ceiling"
+                  ? `The search stopped after ${st.fill.pagesRead} pages of listings, the most a search of this size reads. Looked in ${st.fill.places.join(", ") || "this area"}.`
+                  : "The search credits ran out before the number was reached."}
+            </Callout>
+          )}
+        </div>
+      )}
       {search.status === "done" && failedSources.length > 0 && (
         <div className="mb-4">
           <Callout tone="warn" title={okSources.length ? "Some sources failed; results are from the ones that answered" : "No source answered"}>

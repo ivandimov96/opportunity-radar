@@ -1015,3 +1015,17 @@ export async function researchOneAction(fd: FormData) {
   }
   redirect(withMessage(back, "ok", "Researching this business now."));
 }
+
+/** A person's own reading of a checked business (fits or not, alive or not), or taking it back. Free; starts nothing. */
+export async function labelCheckAction(fd: FormData) {
+  await requireOwner();
+  const back = backTo(fd, "/searches/check");
+  const field = str(fd, "field");
+  const value = str(fd, "value");
+  if (!["fits", "isAlive"].includes(field) || !["yes", "no", ""].includes(value)) redirect(back);
+  const { labelCheck } = await import("@/lib/search-checks");
+  const ok = await labelCheck(str(fd, "id"), field as "fits" | "isAlive", (value || null) as "yes" | "no" | null);
+  if (!ok) redirect(withMessage(back, "error", "That business is not in the list any more."));
+  revalidatePath("/searches/check");
+  redirect(back);
+}

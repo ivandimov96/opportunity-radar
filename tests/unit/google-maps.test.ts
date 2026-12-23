@@ -6,7 +6,8 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { resetEnv, useTempDb } from "../helpers";
-import { _setSerperFetch, fetchMapsPage, googleMapsProvider, googleQueriesFor, mapPosition, resultToCandidate, splitAddress, zoomFor, type SerperPlace } from "@/lib/discovery/google-maps";
+import { _setSerperFetch, fetchMapsPage, googleMapsProvider, googleQueriesFor, mapPosition, resultToCandidate, splitAddress, townsAround, zoomFor, type SerperPlace } from "@/lib/discovery/google-maps";
+import { findPlace } from "@/lib/geo/world";
 import { usageTotal } from "@/lib/discovery/usage";
 import { ProviderError } from "@/lib/discovery/types";
 
@@ -143,6 +144,43 @@ describe("google maps provider (Serper)", () => {
     calls.length = 0;
     expect((await googleMapsProvider.discover(query({ maxResults: 25 }))).candidates).toHaveLength(40);
     expect(calls.length).toBe(2);
+  });
+
+  it("asked to fill the number, reads on until enough pass, and says it reached it", async () => {
+    transport((body) => json(200, page(Array.from({ length: 20 }, (_, i) => listing((Number(body.page ?? 1) - 1) * 20 + i + 1)))));
+    // Twenty are asked for; the engine's filters (stood in for here) are satisfied only once thirty are collected.
+    const r = await googleMapsProvider.discover(query({ maxResults: 20 }), { enough: async (found) => found.length >= 30 });
+    expect(calls.length).toBe(2);
+    expect(r.candidates).toHaveLength(40);
+    expect(r.fill).toMatchObject({ pagesRead: 2, pageCeiling: 3, stopped: "reached" });
+  });
+
+  it("asked to fill the number, never reads more than three times the pages that number needs", async () => {
+    transport((body) => json(200, page(Array.from({ length: 20 }, (_, i) => listing((Number(body.page ?? 1) - 1) * 20 + i + 1)))));
+    const r = await googleMapsProvider.discover(query({ maxResults: 20, areaMode: "area", radiusKm: undefined }), { enough: async () => false });
+    expect(calls.length).toBe(3); // 9 credits at most for a search of 20
+    expect(r.fill).toMatchObject({ pagesRead: 3, pageCeiling: 3, stopped: "ceiling" });
+  });
+
+  it("asked to fill the number, goes on to the nearest towns when the city has no more, and says where it looked", async () => {
+    const towns = townsAround("US", "TX", "Austin");
+    expect(towns.length).toBeGreaterThan(0);
+    const town = findPlace("US", towns[0].region, towns[0].name)!;
+    transport((body) => {
+      // Austin has five; the first town around it has a full page.
+      const inTown = String(body.q).includes(`in ${town.name}`);
+      return json(200, page(inTown ? Array.from({ length: 20 }, (_, i) => listing(100 + i, { latitude: town.lat, longitude: town.lon })) : Array.from({ length: 5 }, (_, i) => listing(i + 1))));
+    });
+    const r = await googleMapsProvider.discover(query({ maxResults: 20, areaMode: "area", radiusKm: undefined }), { enough: async (found) => found.length >= 20 });
+    expect(calls.map((c) => String(c.body.q))).toEqual([expect.stringContaining("in Austin"), expect.stringContaining(`in ${town.name}`)]);
+    expect(r.candidates).toHaveLength(25);
+    expect(r.fill).toMatchObject({ pagesRead: 2, stopped: "reached", places: ["Austin", town.name] });
+    // A distance the person set is kept to: no town around is looked at.
+    await useTempDb();
+    calls.length = 0;
+    const kept = await googleMapsProvider.discover(query({ maxResults: 20 }), { enough: async () => false });
+    expect(kept.fill).toMatchObject({ stopped: "exhausted", places: ["Austin"] });
+    expect(calls.every((c) => !String(c.body.q).includes(town.name))).toBe(true);
   });
 
   it("refuses to fetch once the credit budget is reached, and keeps what it has when the budget runs out mid-search", async () => {

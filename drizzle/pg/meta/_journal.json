@@ -148,6 +148,13 @@
       "when": 1798039424668,
       "tag": "0020_idea_flow",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1798055714315,
+      "tag": "0021_candidate_checks",
+      "breakpoints": true
     }
   ]
 }

@@ -3,6 +3,7 @@
  * parsing of a submitted form. Used by the server action, the form (for
  * defaults and labels) and the tests.
  */
+import { CRITERIA_MAX, CRITERION_MAX_CHARS } from "@/lib/discovery/criteria-limits";
 import { z } from "zod";
 import { distanceText } from "@/lib/distance";
 import type { SearchFilters } from "@/db/schema";
@@ -60,6 +61,26 @@ export const SearchInput = z
     /** Which of the operator's offers the search is for, and what the research should look for in what it finds. */
     offerId: z.string().trim().max(40).regex(/^[a-zA-Z0-9_-]*$/, "Choose an offer from the list").optional(),
     lookFor: z.string().trim().max(LOOK_FOR_MAX, `At most ${LOOK_FOR_MAX} characters`).optional(),
+    /** Count only businesses that fit, and the person's own criteria for it (sent as one JSON list). */
+    fitCheck: z.boolean().default(false),
+    criteria: z
+      .string()
+      .optional()
+      .transform((text, ctx) => {
+        if (!text) return [];
+        let list: unknown;
+        try {
+          list = JSON.parse(text);
+        } catch {
+          list = null;
+        }
+        const ok = z.array(z.object({ text: z.string().trim().min(3, "Write each line out").max(CRITERION_MAX_CHARS, `At most ${CRITERION_MAX_CHARS} characters a line`), must: z.boolean() })).max(CRITERIA_MAX, `At most ${CRITERIA_MAX} lines`).safeParse(list);
+        if (!ok.success) {
+          ctx.addIssue({ code: "custom", message: ok.error.issues[0]?.message ?? "Check the lines" });
+          return [];
+        }
+        return ok.data;
+      }),
   })
   .superRefine((v, ctx) => {
     const playbook = getPlaybook(v.industry);
@@ -112,6 +133,8 @@ export function rawSearchValues(fd: FormData) {
     providers: fd.getAll("providers").map(String),
     offerId: str(fd, "offerId"),
     lookFor: str(fd, "lookFor"),
+    fitCheck: bool(fd, "fitCheck", false),
+    criteria: str(fd, "criteria"),
   };
 }
 export type RawSearchValues = ReturnType<typeof rawSearchValues>;
@@ -145,7 +168,7 @@ export function parseSearchForm(fd: FormData): { ok: true; values: SearchInputVa
   const where = v.areaMode === "radius" && v.city ? `${distanceText(v.radiusKm, v.country)} around ${v.city}` : [v.city, v.region].filter(Boolean).join(", ") || v.country;
   const segs = v.segments.length && v.segments.length < playbook.segments.length ? ` (${v.segments.map((k) => playbook.segments.find((s) => s.key === k)?.label ?? k).join(", ")})` : "";
   const name = v.name || `${playbook.key === "generic" && v.customCategory ? v.customCategory : playbook.label}${segs} · ${where}`;
-  const filters: SearchFilters = { segments: v.segments, areaMode: v.areaMode, radiusKm: v.radiusKm, requirePhone: v.requirePhone, excludeChains: v.excludeChains, skipKnown: v.skipKnown, minLeadScore: v.minLeadScore, autoInvestigateLimit: v.autoInvestigateLimit, centerLat: v.centerLat, centerLon: v.centerLon, customCategory: v.customCategory ?? null, autoSave: v.autoSave, minReviews: v.minReviews, minRating: v.minRating, ...(v.offerId && v.offerId !== "main" ? { offerId: v.offerId } : {}), ...(v.lookFor ? { lookFor: v.lookFor } : {}) };
+  const filters: SearchFilters = { segments: v.segments, areaMode: v.areaMode, radiusKm: v.radiusKm, requirePhone: v.requirePhone, excludeChains: v.excludeChains, skipKnown: v.skipKnown, minLeadScore: v.minLeadScore, autoInvestigateLimit: v.autoInvestigateLimit, centerLat: v.centerLat, centerLon: v.centerLon, customCategory: v.customCategory ?? null, autoSave: v.autoSave, minReviews: v.minReviews, minRating: v.minRating, ...(v.offerId && v.offerId !== "main" ? { offerId: v.offerId } : {}), ...(v.lookFor ? { lookFor: v.lookFor } : {}), ...(v.fitCheck ? { fitCheck: true, criteria: v.criteria } : {}) };
   return { ok: true, values: v, filters, name };
 }
 

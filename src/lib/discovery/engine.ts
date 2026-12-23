@@ -19,7 +19,10 @@ import { newId, nowIso } from "@/lib/ids";
 import { ensureProspect } from "@/lib/pipeline/prospects";
 import { leadScore, type LeadHints } from "@/lib/scoring/lead";
 import { filtersOf } from "@/lib/search-input";
+import { getPlaybook } from "@/lib/industries";
+import { recentCheck, storeCheck } from "@/lib/search-checks";
 import { resolveSearchArea } from "./area";
+import { criteriaFor, criteriaKey, screenCandidate, type ScreenOutcome } from "./screen";
 import { haversineKm } from "./cells";
 import { upsertCandidate } from "./dedupe";
 import { findRemoved } from "@/lib/pipeline/removed";
@@ -269,6 +272,12 @@ export interface RunOptions {
   onProgress?: (m: string) => void;
   /** Test seam: replaces the registry. */
   providers?: Partial<Record<DiscoveryProviderKey, DiscoveryProvider>>;
+  /**
+   * Work towards the number of businesses the search asks for: the source reads on (further pages, then the
+   * towns around) until that many pass the filters, within its page limit. Off, the source reads only the
+   * pages that number needs, as searches whose cost is promised beforehand rely on.
+   */
+  fill?: boolean;
 }
 
 export interface RunOutcome {
@@ -281,6 +290,105 @@ export interface RunOutcome {
 }
 
 const PROVIDER_RANK: Record<string, number> = PROVIDER_TRUST;
+
+/** A search checks at most this many websites for each business it was asked for, and never more than this in all. */
+export const FIT_CHECKS_PER_WANTED = 3;
+export const FIT_CHECKS_MAX = 90;
+
+/**
+ * The fit check of one search run: checks what it is given (a few at a time, each website once, using a check
+ * made earlier for the same criteria when there is one), keeps every check, and says how it stands.
+ */
+function fitChecker(search: SearchRow, kind: string, own: { text: string; must: boolean }[]) {
+  const criteria = criteriaFor(kind, own);
+  const key = criteriaKey(kind, own);
+  const ceiling = Math.min(search.maxResults * FIT_CHECKS_PER_WANTED, FIT_CHECKS_MAX);
+  const seen = new Map<string, { outcome: ScreenOutcome; wishes: number }>();
+  let paid = 0;
+  const outcomeOf = (m: MergedCandidate) => (m.websiteDomain ? (seen.get(m.websiteDomain)?.outcome ?? null) : null);
+  return {
+    outcomeOf,
+    wishes: (m: MergedCandidate) => (m.websiteDomain ? (seen.get(m.websiteDomain)?.wishes ?? 0) : 0),
+    count: (ranked: { m: MergedCandidate }[]) => ranked.filter((r) => outcomeOf(r.m) === "match").length,
+    spent: () => paid >= ceiling,
+    report(ranked: { m: MergedCandidate }[]): NonNullable<SearchStats["fit"]> {
+      const n = (o: ScreenOutcome) => ranked.filter((r) => outcomeOf(r.m) === o).length;
+      return { key, checked: seen.size, ceiling, fit: n("match"), unclear: n("unknown"), rejected: n("reject"), unreadable: n("dead") };
+    },
+    async check(ranked: { m: MergedCandidate }[], say: (m: string) => void, signal?: AbortSignal) {
+      const todo = ranked.filter((r) => r.m.website && r.m.websiteDomain && !seen.has(r.m.websiteDomain));
+      for (let i = 0; i < todo.length; i += 3) {
+        signal?.throwIfAborted();
+        // Enough already fit, or the most this search may check is used up: nothing more is read.
+        if (this.count(ranked) >= search.maxResults || paid >= ceiling) return;
+        say(`Checking websites: ${this.count(ranked)} of ${search.maxResults} fit so far`);
+        await Promise.all(
+          todo.slice(i, i + 3).map(async ({ m }) => {
+            const domain = m.websiteDomain!;
+            const before = await recentCheck(key, domain);
+            if (before) {
+              seen.set(domain, { outcome: before.outcome as ScreenOutcome, wishes: before.answers.filter((a) => a.weight === "should" && a.answer === "yes").length });
+              return;
+            }
+            paid++;
+            const r = await screenCandidate({ name: m.name, website: m.website!, category: m.category, address: [m.street, m.city, m.region, m.postalCode].filter(Boolean).join(", ") || null, phone: m.phone }, criteria, { signal });
+            seen.set(domain, { outcome: r.outcome, wishes: r.shouldsMet });
+            await storeCheck({ batch: `search:${search.id}`, profileKey: key, seller: search.name, source: "maps", foundBy: m.primary.matchedBy ?? search.name, position: seen.size, name: m.name, domain, url: m.website!, alive: r.alive, aliveReason: r.aliveReason, outcome: r.outcome, why: r.why, what: r.what, answers: r.answers, credits: r.credits, costUsd: r.costUsd });
+          }),
+        );
+      }
+    },
+  };
+}
+
+type Ranked = { m: MergedCandidate; lead: ReturnType<typeof leadScore>; existing: { id: string; via: string } | null };
+type SkipCounts = Partial<Pick<SearchStats, "skippedClosed" | "skippedNoWebsite" | "skippedNoPhone" | "skippedChains" | "skippedReviews" | "skippedRemoved" | "skippedKnown">>;
+
+/**
+ * What is left of the merged records once the search's filters have been applied, best lead first. The
+ * counts of what was left out are added to `counts`.
+ */
+async function rankMerged(db: Db, search: SearchRow, merged: MergedCandidate[], counts: SkipCounts): Promise<Ranked[]> {
+  const filters = filtersOf(search);
+  const ranked: Ranked[] = [];
+  for (const m of merged) {
+    if (m.operatingStatus === "closed") {
+      counts.skippedClosed = (counts.skippedClosed ?? 0) + 1;
+      continue;
+    }
+    if (search.requireWebsite && !m.website) {
+      counts.skippedNoWebsite = (counts.skippedNoWebsite ?? 0) + 1;
+      continue;
+    }
+    if (filters.requirePhone && !m.phone) {
+      counts.skippedNoPhone = (counts.skippedNoPhone ?? 0) + 1;
+      continue;
+    }
+    const hints: LeadHints = { brand: m.brand, ...listingSignals(m) };
+    const lead = leadScore({ name: m.name, industry: search.industry, website: m.website, phone: m.phone, email: m.email, street: m.street, city: m.city, category: m.category }, hints);
+    if (filters.excludeChains && lead.kind === "chain") {
+      counts.skippedChains = (counts.skippedChains ?? 0) + 1;
+      continue;
+    }
+    // Review limits: a listing that does not show the figure cannot pass a limit set on it.
+    if ((filters.minReviews && (hints.reviewCount ?? 0) < filters.minReviews) || (filters.minRating && (hints.rating ?? 0) < filters.minRating)) {
+      counts.skippedReviews = (counts.skippedReviews ?? 0) + 1;
+      continue;
+    }
+    // Removed by the operator earlier: never listed or saved again, whatever the filters say.
+    if (await findRemoved(db, m)) {
+      counts.skippedRemoved = (counts.skippedRemoved ?? 0) + 1;
+      continue;
+    }
+    const existing = await findExistingBusiness(db, m);
+    if (filters.skipKnown && existing) {
+      counts.skippedKnown = (counts.skippedKnown ?? 0) + 1;
+      continue;
+    }
+    ranked.push({ m, lead, existing });
+  }
+  return ranked.sort((a, b) => b.lead.score - a.lead.score || (PROVIDER_RANK[a.m.primary.provider] ?? 9) - (PROVIDER_RANK[b.m.primary.provider] ?? 9));
+}
 
 export async function runDiscovery(db: Db, search: SearchRow, opts: RunOptions = {}): Promise<RunOutcome> {
   const filters = filtersOf(search);
@@ -336,6 +444,9 @@ export async function runDiscovery(db: Db, search: SearchRow, opts: RunOptions =
     }
   }
 
+  // The fit check, when the search asks for it and the number is being worked towards.
+  const fit = opts.fill && filters.fitCheck ? fitChecker(search, filters.customCategory?.trim() || getPlaybook(search.industry).label.toLowerCase(), filters.criteria ?? []) : null;
+
   // ---- 2. Collect, each source on its own.
   const collected: BusinessCandidate[] = [];
   let retryable: ProviderError | null = null;
@@ -350,7 +461,18 @@ export async function runDiscovery(db: Db, search: SearchRow, opts: RunOptions =
     }
     opts.onProgress?.(`Discovering via ${p.label}`);
     try {
-      const result = await p.discover(query, { signal: opts.signal, onProgress: (m) => opts.onProgress?.(`${p.label}: ${m}`) });
+      // "Enough" is asked of the same filters the run applies afterwards, on what has been collected so far.
+      // With the fit check, what passes the filters is checked on its website first, and only what fits counts.
+      const enough = !opts.fill
+        ? undefined
+        : async (found: BusinessCandidate[]) => {
+            const passing = await rankMerged(db, search, mergeCandidates(found), {});
+            if (!fit) return passing.length >= search.maxResults;
+            await fit.check(passing, (m) => opts.onProgress?.(m), opts.signal);
+            return fit.count(passing) >= search.maxResults || fit.spent();
+          };
+      const result = await p.discover(query, { signal: opts.signal, onProgress: (m) => opts.onProgress?.(`${p.label}: ${m}`), enough });
+      if (result.fill) stats.fill = { ...result.fill, wanted: search.maxResults, got: 0 };
       stats.providerResults[p.key] = { found: result.candidates.length, durationMs: Date.now() - t0, cached: result.cached, release: result.release ?? undefined };
       if (result.release) stats.releases![p.key] = result.release;
       if (result.cached) cachedStates.push(result.cached);
@@ -381,47 +503,19 @@ export async function runDiscovery(db: Db, search: SearchRow, opts: RunOptions =
   if (uncertain) note(`${uncertain} possible duplicate(s) kept separate for review`);
 
   // ---- 4. Filters with skip counts, lead score, rank.
-  type Ranked = { m: MergedCandidate; lead: ReturnType<typeof leadScore>; existing: { id: string; via: string } | null };
-  const ranked: Ranked[] = [];
-  for (const m of merged) {
-    if (m.operatingStatus === "closed") {
-      stats.skippedClosed!++;
-      continue;
-    }
-    if (search.requireWebsite && !m.website) {
-      stats.skippedNoWebsite++;
-      continue;
-    }
-    if (filters.requirePhone && !m.phone) {
-      stats.skippedNoPhone!++;
-      continue;
-    }
-    const hints: LeadHints = { brand: m.brand, ...listingSignals(m) };
-    const lead = leadScore({ name: m.name, industry: search.industry, website: m.website, phone: m.phone, email: m.email, street: m.street, city: m.city, category: m.category }, hints);
-    if (filters.excludeChains && lead.kind === "chain") {
-      stats.skippedChains!++;
-      continue;
-    }
-    // Review limits: a listing that does not show the figure cannot pass a limit set on it.
-    if ((filters.minReviews && (hints.reviewCount ?? 0) < filters.minReviews) || (filters.minRating && (hints.rating ?? 0) < filters.minRating)) {
-      stats.skippedReviews = (stats.skippedReviews ?? 0) + 1;
-      continue;
-    }
-    // Removed by the operator earlier: never listed or saved again, whatever the filters say.
-    if (await findRemoved(db, m)) {
-      stats.skippedRemoved = (stats.skippedRemoved ?? 0) + 1;
-      continue;
-    }
-    const existing = await findExistingBusiness(db, m);
-    if (filters.skipKnown && existing) {
-      stats.skippedKnown!++;
-      continue;
-    }
-    ranked.push({ m, lead, existing });
+  let ranked = await rankMerged(db, search, merged, stats);
+  if (fit) {
+    // Only what fits is listed: the ones showing more of what was wished for first, then by lead score.
+    stats.fit = fit.report(ranked);
+    ranked = ranked.filter((r) => fit.outcomeOf(r.m) === "match").sort((a, b) => fit.wishes(b.m) - fit.wishes(a.m) || b.lead.score - a.lead.score);
+    note(`Fit check: ${stats.fit.checked} website(s) checked (at most ${stats.fit.ceiling}): ${stats.fit.fit} fit, ${stats.fit.unclear} not enough to tell, ${stats.fit.rejected} do not fit, ${stats.fit.unreadable} not readable`);
   }
-  ranked.sort((a, b) => b.lead.score - a.lead.score || (PROVIDER_RANK[a.m.primary.provider] ?? 9) - (PROVIDER_RANK[b.m.primary.provider] ?? 9));
   stats.ranked = ranked.length;
   note(`Ranking: ${merged.length} unique business(es); ${stats.skippedClosed} closed, ${stats.skippedNoWebsite} without website, ${stats.skippedNoPhone} without phone, ${stats.skippedChains} chain(s), ${stats.skippedReviews ?? 0} below the review limits, ${stats.skippedKnown} already known skipped, ${stats.skippedRemoved ?? 0} removed by you earlier; ${ranked.length} ranked by lead score; cap ${search.maxResults}`);
+  if (stats.fill) {
+    stats.fill.got = Math.min(ranked.length, search.maxResults);
+    note(`Asked for ${stats.fill.wanted}: ${stats.fill.got} found after ${stats.fill.pagesRead} page(s) in ${stats.fill.places.join(", ") || "the area"} (${stats.fill.stopped === "reached" ? "enough" : stats.fill.stopped === "exhausted" ? "nothing more to read there" : stats.fill.stopped === "ceiling" ? `the limit of ${stats.fill.pageCeiling} pages` : "the search credits ran out"})`);
+  }
 
   // ---- 5. Store candidates (every source kept), replacing the previous run's.
   const listed = ranked.slice(0, search.maxResults);
