@@ -21,6 +21,9 @@ export default async function SearchesPage({ searchParams }: { searchParams: Pro
         title="Searches"
         actions={
           <>
+            <Link href="/searches/check" className="btn">
+              <Icon name="check" /> Search check
+            </Link>
             <Link href="/import" className="btn">
               <Icon name="upload" /> Import CSV
             </Link>

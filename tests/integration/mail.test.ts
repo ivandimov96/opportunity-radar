@@ -382,4 +382,24 @@ describe("sending and reply tracking", () => {
     await seed("Waiting Co", "w@waiting.example", "ready");
     expect((await runScheduler()).research).toBe(0);
   });
+
+  it("leaves a business alone that a person's own search found: that search's choice decides, not the product", async () => {
+    resetEnv({ ...env, FIRECRAWL_API_KEY: "test" });
+    const { searches: searchTable, searchResults } = await import("@/db/schema");
+    const found = async (name: string, by: "person" | "product") => {
+      const id = newId();
+      const searchId = newId();
+      await db.insert(businesses).values({ id, name, nameNormalized: name.toLowerCase(), industry: "generic", firstProvider: "google_maps", website: `https://${name.toLowerCase().replace(/\W/g, "")}.example`, leadScore: 90, kind: "independent", status: "new" });
+      await db.insert(searchTable).values({ id: searchId, name: `${name} search`, industry: "generic", country: "US", city: "Austin", maxResults: 20, providers: ["google_maps"], requireWebsite: true, autoInvestigate: false, filters: { segments: [], areaMode: "area", radiusKm: 15, requirePhone: false, excludeChains: true, skipKnown: true, minLeadScore: 50, autoInvestigateLimit: null, customCategory: "sign makers", autoSave: true, ...(by === "product" ? { auto: true } : {}) }, status: "done" });
+      await db.insert(searchResults).values({ searchId, businessId: id, rank: 1, wasNew: true });
+      return id;
+    };
+    const listed = await found("Listed Only Co", "person");
+    const own = await found("Found By The Product", "product");
+    await saveSettings({ researchPerDay: 10 });
+    expect((await runScheduler()).research).toBe(1);
+    const queued = (await db.select().from(jobs).where(eq(jobs.type, "investigate_business"))).map((j) => j.payload.businessId);
+    expect(queued).toEqual([own]);
+    expect((await db.select().from(businesses).where(eq(businesses.id, listed)).then((r) => r[0])).status).toBe("new");
+  });
 });

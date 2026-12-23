@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Find businesses that fit: interface proposal</title>
+<style>
+  :root { --bg:#f3f5f8; --surface:#fff; --surface-2:#f7f8fb; --surface-3:#eceff4; --border:#dfe3ea; --border-strong:#c6ccd8; --text:#16213a; --muted:#4d586c; --faint:#7b8598; --accent:#1d4fa3; --accent-hover:#173f84; --accent-soft:#e8effa; --ok:#1f7a4d; --ok-soft:#e6f4ec; --warn:#a85a08; --warn-soft:#fdf3e2; --bad:#b3261e; --bad-soft:#fcebea; --radius:10px; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  .note { background:#16213a; color:#fff; padding:10px 20px; font-size:13px; display:flex; gap:16px; align-items:center; flex-wrap:wrap; }
+  .note b { font-weight:600; }
+  .note button { background:transparent; color:#fff; border:1px solid rgba(255,255,255,.35); border-radius:999px; padding:4px 12px; font:inherit; cursor:pointer; }
+  .note button.on { background:#fff; color:#16213a; border-color:#fff; font-weight:600; }
+  .shell { display:grid; grid-template-columns:210px 1fr; min-height:calc(100vh - 44px); }
+  .side { background:var(--surface); border-right:1px solid var(--border); padding:18px 12px; }
+  .brand { font-weight:700; padding:0 10px 16px; }
+  .side a { display:block; padding:8px 10px; border-radius:7px; color:var(--muted); text-decoration:none; }
+  .side a.on { background:var(--accent-soft); color:var(--accent-hover); font-weight:600; }
+  main { padding:28px 36px 60px; max-width:1060px; width:100%; }
+  h1 { font-size:24px; margin:0 0 4px; letter-spacing:-.01em; }
+  .sub { color:var(--muted); margin:0 0 22px; }
+  .card { background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); padding:20px 22px; margin-bottom:16px; }
+  .card h2 { font-size:16px; margin:0 0 2px; display:flex; align-items:center; gap:10px; }
+  .num { width:24px; height:24px; border-radius:50%; background:var(--accent); color:#fff; display:inline-grid; place-items:center; font-size:13px; font-weight:700; flex:none; }
+  .hint { color:var(--muted); font-size:13.5px; margin:0 0 14px 34px; }
+  .body { margin-left:34px; }
+  .row { display:flex; gap:12px; flex-wrap:wrap; }
+  label.f { display:block; font-size:13px; font-weight:600; color:var(--muted); margin-bottom:4px; }
+  input[type=text], select { font:inherit; color:inherit; border:1px solid var(--border-strong); border-radius:7px; padding:8px 10px; background:#fff; width:100%; }
+  .grow { flex:1 1 220px; }
+  .crit { display:grid; grid-template-columns:1fr auto auto; gap:10px; align-items:center; padding:9px 0; border-top:1px solid var(--border); }
+  .crit:first-of-type { border-top:0; }
+  .crit .where { font-size:12px; color:var(--faint); display:block; }
+  .seg { display:inline-flex; border:1px solid var(--border-strong); border-radius:7px; overflow:hidden; }
+  .seg button { font:inherit; font-size:13px; border:0; background:#fff; padding:6px 11px; cursor:pointer; color:var(--muted); }
+  .seg button + button { border-left:1px solid var(--border-strong); }
+  .seg button.on { background:var(--accent); color:#fff; font-weight:600; }
+  .x { border:0; background:transparent; color:var(--faint); font-size:18px; cursor:pointer; padding:2px 6px; }
+  .link { background:none; border:0; color:var(--accent); font:inherit; cursor:pointer; padding:0; }
+  .choice { display:flex; gap:8px; flex-wrap:wrap; }
+  .choice button { font:inherit; border:1px solid var(--border-strong); background:#fff; border-radius:7px; padding:8px 16px; cursor:pointer; min-width:64px; }
+  .choice button.on { border-color:var(--accent); background:var(--accent-soft); color:var(--accent-hover); font-weight:700; }
+  .src { display:flex; align-items:flex-start; gap:10px; padding:8px 0; }
+  .src small { color:var(--muted); display:block; }
+  .tag { font-size:12px; font-weight:600; border-radius:999px; padding:2px 9px; white-space:nowrap; }
+  .t-ok { background:var(--ok-soft); color:var(--ok); } .t-warn { background:var(--warn-soft); color:var(--warn); } .t-bad { background:var(--bad-soft); color:var(--bad); } .t-n { background:var(--surface-3); color:var(--muted); } .t-a { background:var(--accent-soft); color:var(--accent-hover); }
+  .go { position:sticky; bottom:0; background:var(--surface); border:1px solid var(--border-strong); border-radius:var(--radius); padding:14px 20px; display:flex; align-items:center; justify-content:space-between; gap:16px; box-shadow:0 8px 24px -10px rgba(22,33,58,.22); }
+  .btn { font:inherit; font-weight:600; border-radius:8px; padding:10px 18px; cursor:pointer; border:1px solid var(--border-strong); background:#fff; color:var(--text); }
+  .btn.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  .btn.primary:hover { background:var(--accent-hover); }
+  .btn.sm { padding:6px 12px; font-size:13px; }
+  .funnel { display:grid; grid-template-columns:repeat(5,1fr); gap:10px; }
+  .box { border:1px solid var(--border); border-radius:var(--radius); padding:12px 14px; background:var(--surface-2); }
+  .box b { font-size:26px; display:block; line-height:1.1; font-variant-numeric:tabular-nums; }
+  .box span { font-size:13px; color:var(--muted); }
+  .box.fit { background:var(--ok-soft); border-color:#bfe0cc; } .box.fit b { color:var(--ok); }
+  .bar { height:10px; background:var(--surface-3); border-radius:999px; overflow:hidden; margin:10px 0 6px; }
+  .bar i { display:block; height:100%; background:var(--ok); width:0; transition:width .5s; }
+  .log { font-size:13.5px; color:var(--muted); margin:0; padding:0; list-style:none; }
+  .log li { padding:5px 0; border-top:1px solid var(--border); display:flex; gap:10px; }
+  .log li:first-child { border-top:0; }
+  .log time { color:var(--faint); flex:none; width:64px; }
+  .tabs { display:flex; gap:4px; border-bottom:1px solid var(--border); margin:0 0 14px; }
+  .tabs button { font:inherit; border:0; background:none; padding:10px 14px; cursor:pointer; color:var(--muted); border-bottom:2px solid transparent; margin-bottom:-1px; }
+  .tabs button.on { color:var(--accent-hover); border-color:var(--accent); font-weight:700; }
+  .biz { border:1px solid var(--border); border-radius:var(--radius); padding:14px 16px; margin-bottom:10px; background:#fff; }
+  .biz .top { display:flex; justify-content:space-between; gap:12px; align-items:flex-start; }
+  .biz .name { font-weight:700; } .biz .meta { font-size:13px; color:var(--faint); }
+  .why { margin:10px 0 0; padding:0; list-style:none; font-size:13.5px; }
+  .why li { display:grid; grid-template-columns:20px 190px 1fr; gap:6px; padding:3px 0; align-items:baseline; }
+  .why q { color:var(--muted); }
+  .y { color:var(--ok); font-weight:700; } .q { color:var(--warn); font-weight:700; } .n { color:var(--bad); font-weight:700; }
+  .callout { border:1px solid #f0d9ad; background:var(--warn-soft); color:#6b3d05; border-radius:var(--radius); padding:12px 16px; margin-bottom:16px; font-size:14px; }
+  .callout.ok { border-color:#bfe0cc; background:var(--ok-soft); color:#155a38; }
+  .screen { display:none; } .screen.on { display:block; }
+  .muted { color:var(--muted); } .right { text-align:right; }
+  .sp { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }
+</style>
+</head>
+<body>
+<div class="note">
+  <b>Proposal, not the product.</b> <span>Invented businesses. Click through the three screens:</span>
+  <button data-go="ask" class="on">1. Ask</button><button data-go="run">2. While it works</button><button data-go="result">3. Result</button><button data-go="short">3b. When too few fit</button>
+</div>
+<div class="shell">
+  <nav class="side">
+    <div class="brand">Opportunity Radar</div>
+    <a>Dashboard</a><a>To do</a><a class="on">Find businesses</a><a>Businesses</a><a>Outreach</a><a>Pipeline</a><a>Settings</a>
+  </nav>
+  <main>
+
+  <!-- ============ 1. ASK ============ -->
+  <section class="screen on" id="ask">
+    <h1>Find businesses that fit</h1>
+    <p class="sub">Say who you are looking for. We keep looking and checking until we have as many as you asked for, and show you only the ones that fit.</p>
+
+    <div class="card">
+      <h2><span class="num">1</span> Who and where</h2>
+      <p class="hint">Filled in from your profile. Change it for this search only.</p>
+      <div class="body row">
+        <div class="grow"><label class="f">Kind of business</label><input type="text" value="Metal fabricators"></div>
+        <div class="grow"><label class="f">Place</label><input type="text" value="Newark, New Jersey, United States"></div>
+        <div style="flex:0 0 150px"><label class="f">Distance</label><select><option>Within 25 km</option><option selected>Within 50 km</option><option>Whole state</option><option>Whole country</option></select></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2><span class="num">2</span> What makes a business fit</h2>
+      <p class="hint">Each line is checked on the business's own website. <b>Required</b> means a business without it is not shown. <b>Nice to have</b> only moves it up the list.</p>
+      <div class="body" id="crits">
+        <div class="crit"><div>Does metal fabrication, machining or welding as its own business<span class="where">Checked on: listing, website</span></div><div class="seg"><button class="on">Required</button><button>Nice to have</button></div><button class="x" title="Remove">×</button></div>
+        <div class="crit"><div>Is located in New Jersey<span class="where">Checked on: listing address</span></div><div class="seg"><button class="on">Required</button><button>Nice to have</button></div><button class="x" title="Remove">×</button></div>
+        <div class="crit"><div>Is hiring: open positions, a careers page or a call for applicants<span class="where">Checked on: website, careers page</span></div><div class="seg"><button class="on">Required</button><button>Nice to have</button></div><button class="x" title="Remove">×</button></div>
+        <div class="crit"><div>Has 50 or more employees, several plants, or a large facility<span class="where">Checked on: website</span></div><div class="seg"><button>Required</button><button class="on">Nice to have</button></div><button class="x" title="Remove">×</button></div>
+        <div style="padding-top:10px"><button class="link">+ Add a line</button> <span class="muted" style="font-size:13px">· These came from "Signs of a good fit" in your profile.</span></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2><span class="num">3</span> How many do you want</h2>
+      <p class="hint">The number of businesses that fit, not the number we look at.</p>
+      <div class="body">
+        <div class="choice" id="want"><button>5</button><button class="on">10</button><button>20</button><button>30</button></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2><span class="num">4</span> Where we look <button class="link" id="srcToggle" style="font-size:13px;font-weight:400">Change</button></h2>
+      <p class="hint" id="srcSummary">Map listings and web search, chosen for what you asked.</p>
+      <div class="body" id="srcList" style="display:none">
+        <label class="src"><input type="checkbox" checked> <span><b>Map listings</b> <span class="tag t-ok">On</span><small>Businesses with an address in the place you named. Best for local businesses.</small></span></label>
+        <label class="src"><input type="checkbox" checked> <span><b>Web search by description</b> <span class="tag t-ok">On</span><small>Companies described by what they do. Best for larger companies.</small></span></label>
+        <label class="src"><input type="checkbox" disabled> <span><b>Job postings</b> <span class="tag t-n">Not connected</span><small>Would answer "is hiring" directly. Without it, hiring is read from each website.</small></span></label>
+        <label class="src"><input type="checkbox" checked> <span><b>Businesses you already have</b> <span class="tag t-ok">On</span><small>Checked earlier and never contacted. Looked at first, at no cost.</small></span></label>
+      </div>
+    </div>
+
+    <div class="go">
+      <div>
+        <div><b>We will look at up to <span id="cap">80</span> businesses to find <span id="wantN">10</span> that fit.</b></div>
+        <div class="muted" style="font-size:13.5px">Uses at most <span id="cap2">80</span> of the 412 checks left this month. Nothing is researched or written until you choose it.</div>
+      </div>
+      <button class="btn primary" data-go="run">Find <span id="wantN2">10</span> that fit</button>
+    </div>
+  </section>
+
+  <!-- ============ 2. RUN ============ -->
+  <section class="screen" id="run">
+    <div class="sp"><div><h1>Metal fabricators · Newark, NJ, within 50 km</h1><p class="sub">Looking for 10 that fit. You can leave this page; it keeps working.</p></div><button class="btn" data-go="result">Stop now and keep what was found</button></div>
+
+    <div class="card">
+      <div class="sp"><b><span id="rFit">0</span> of 10 found</b><span class="muted" id="rRound">Round 1 of up to 4 · Newark</span></div>
+      <div class="bar"><i id="rBar"></i></div>
+      <div class="funnel" style="margin-top:14px">
+        <div class="box"><b id="rFound">0</b><span>found</span></div>
+        <div class="box"><b id="rAlive">0</b><span>working businesses</span></div>
+        <div class="box fit"><b id="rFit2">0</b><span>fit</span></div>
+        <div class="box"><b id="rUnclear">0</b><span>not enough to tell</span></div>
+        <div class="box"><b id="rNo">0</b><span>do not fit</span></div>
+      </div>
+      <p class="muted" style="font-size:13.5px;margin:12px 0 0"><span id="rUsed">0</span> of 80 checks used.</p>
+    </div>
+
+    <div class="card">
+      <h2>What is happening</h2>
+      <ul class="log" id="rLog" style="margin-top:10px"></ul>
+    </div>
+
+    <div class="card">
+      <h2>Fits so far</h2>
+      <div id="rList" style="margin-top:12px"><p class="muted" style="margin:0">They appear here as they are found.</p></div>
+    </div>
+  </section>
+
+  <!-- ============ 3. RESULT ============ -->
+  <section class="screen" id="result">
+    <div class="sp"><div><h1>10 metal fabricators that fit</h1><p class="sub">Newark, NJ, within 50 km · finished in 6 minutes · 64 checks used</p></div><div class="row"><button class="btn">Find 10 more</button><button class="btn primary">Research these 10</button></div></div>
+
+    <div class="callout ok"><b>How we got here:</b> 64 found → 59 working businesses → <b>10 fit</b>, 16 not enough to tell, 33 do not fit. It took 3 rounds: Newark, then the towns around it, then a second way of describing the business.</div>
+
+    <div class="tabs" id="tabs"><button class="on" data-tab="fit">Fit (10)</button><button data-tab="unclear">Not enough to tell (16)</button><button data-tab="no">Do not fit (33)</button><button data-tab="dead">Not working (5)</button></div>
+
+    <div data-pane="fit">
+      <div class="biz"><div class="top"><div><div class="name">Harrow Sheet Metal Co.</div><div class="meta">harrowsheetmetal.example · Newark, NJ · found by web search</div></div><div class="row"><span class="tag t-ok">Fits · 4 of 4</span><button class="btn sm">Remove</button></div></div>
+        <ul class="why"><li><span class="y">✓</span><span>Metal fabrication</span><q>precision sheet metal fabrication and finishing</q></li><li><span class="y">✓</span><span>In New Jersey</span><q>215 Mill Street, Newark, NJ</q></li><li><span class="y">✓</span><span>Hiring</span><q>To apply for a job, send a brief resume to</q></li><li><span class="y">✓</span><span>50+ people or large site</span><q>our facility covers 80,000 square feet</q></li></ul></div>
+      <div class="biz"><div class="top"><div><div class="name">Pine Brook Precision</div><div class="meta">pinebrookprecision.example · Riverdale, NJ · found by web search</div></div><div class="row"><span class="tag t-ok">Fits · 4 of 4</span><button class="btn sm">Remove</button></div></div>
+        <ul class="why"><li><span class="y">✓</span><span>Metal fabrication</span><q>sheet metal fabrication and CNC machining for OEMs</q></li><li><span class="y">✓</span><span>In New Jersey</span><q>Riverdale, NJ Headquarters</q></li><li><span class="y">✓</span><span>Hiring</span><q>12 open positions in welding, assembly and quality</q></li><li><span class="y">✓</span><span>50+ people or large site</span><q>four U.S. facilities</q></li></ul></div>
+      <div class="biz"><div class="top"><div><div class="name">Garret Alloy Works</div><div class="meta">garretalloy.example · Fairfield, NJ · found by map listings</div></div><div class="row"><span class="tag t-ok">Fits · 3 of 4</span><button class="btn sm">Remove</button></div></div>
+        <ul class="why"><li><span class="y">✓</span><span>Metal fabrication</span><q>custom titanium and nickel alloy fabrication</q></li><li><span class="y">✓</span><span>In New Jersey</span><q>listing address: Fairfield, NJ 07004</q></li><li><span class="y">✓</span><span>Hiring</span><q>We are looking for certified welders and fitters</q></li><li><span class="q">?</span><span>50+ people or large site</span><span class="muted">Not shown on the website</span></li></ul></div>
+      <p class="muted" style="font-size:13.5px">7 more, in the same form.</p>
+    </div>
+
+    <div data-pane="unclear" style="display:none">
+      <p class="muted">These pass everything we could check, but something required is not shown anywhere we looked. Look yourself and move the good ones up.</p>
+      <div class="biz"><div class="top"><div><div class="name">Ironside Steel Supply &amp; Fabrication</div><div class="meta">ironsidesteel.example · Elizabeth, NJ · found by map listings</div></div><div class="row"><span class="tag t-warn">Hiring not shown</span><button class="btn sm">It fits</button><button class="btn sm">Remove</button></div></div>
+        <ul class="why"><li><span class="y">✓</span><span>Metal fabrication</span><q>full-service steel fabricator and distributor</q></li><li><span class="y">✓</span><span>In New Jersey</span><q>listing address: Elizabeth, NJ 07201</q></li><li><span class="q">?</span><span>Hiring</span><span class="muted">No careers page and no mention of jobs on 2 pages</span></li><li><span class="y">✓</span><span>50+ people or large site</span><q>three locations across New Jersey</q></li></ul></div>
+      <p class="muted" style="font-size:13.5px">15 more.</p>
+    </div>
+
+    <div data-pane="no" style="display:none">
+      <p class="muted">Shown so you can see we did not miss anyone. Grouped by the reason.</p>
+      <div class="biz"><div class="sp"><div><b>Not a fabricator</b> <span class="muted">· 14 businesses</span></div><button class="link">Show them</button></div><div class="meta">Steel suppliers, equipment makers and contractors that sell or install metal but do not fabricate it.</div></div>
+      <div class="biz"><div class="sp"><div><b>Outside New Jersey</b> <span class="muted">· 9 businesses</span></div><button class="link">Show them</button></div><div class="meta">Found by web search; their address is in another state.</div></div>
+      <div class="biz"><div class="sp"><div><b>Not one business</b> <span class="muted">· 7 results</span></div><button class="link">Show them</button></div><div class="meta">Directories, job boards and lists of companies.</div></div>
+      <div class="biz"><div class="sp"><div><b>Already yours</b> <span class="muted">· 3 businesses</span></div><button class="link">Show them</button></div><div class="meta">You contacted them before or removed them.</div></div>
+    </div>
+
+    <div data-pane="dead" style="display:none">
+      <p class="muted">The website did not load, is for sale, or does not belong to the business in the listing.</p>
+      <div class="biz"><div class="top"><div><div class="name">Kestrel Structural Steel</div><div class="meta">kestrelstructural.example · found by map listings</div></div><span class="tag t-n">Website does not load</span></div></div>
+      <p class="muted" style="font-size:13.5px">4 more.</p>
+    </div>
+  </section>
+
+  <!-- ============ 3b. SHORT ============ -->
+  <section class="screen" id="short">
+    <div class="sp"><div><h1>4 metal fabricators fit; you asked for 10</h1><p class="sub">Newark, NJ, within 50 km · stopped after 80 checks, the limit for this search</p></div><div class="row"><button class="btn primary">Research these 4</button></div></div>
+
+    <div class="callout"><b>Why only 4:</b> of 80 businesses we looked at, 31 pass everything except one line. The line that stops most of them is <b>"Is hiring"</b>: it is not shown on 27 websites.</div>
+
+    <div class="card">
+      <h2>What you can do</h2>
+      <div style="margin-top:12px">
+        <div class="biz"><div class="sp"><div><b>Make "Is hiring" nice to have</b><div class="meta">27 more businesses would fit at once, at no extra cost. Those that do show hiring stay at the top.</div></div><button class="btn sm">Do this</button></div></div>
+        <div class="biz"><div class="sp"><div><b>Look further away</b><div class="meta">Whole state of New Jersey in place of 50 km. Up to 80 more checks.</div></div><button class="btn sm">Do this</button></div></div>
+        <div class="biz"><div class="sp"><div><b>Connect job postings</b><div class="meta">Answers "is hiring" from job adverts, not from websites. Needs a provider to be set up.</div></div><button class="btn sm">How</button></div></div>
+        <div class="biz"><div class="sp"><div><b>Keep the 4</b><div class="meta">Nothing more is spent.</div></div><button class="btn sm">Keep</button></div></div>
+      </div>
+    </div>
+  </section>
+
+  </main>
+</div>
+<script>
+  const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
+  let timer = null;
+  function go(id) {
+    $$(".screen").forEach((s) => s.classList.toggle("on", s.id === id));
+    $$(".note button").forEach((b) => b.classList.toggle("on", b.dataset.go === id));
+    clearInterval(timer);
+    if (id === "run") play(new URLSearchParams(location.search).has("still"));
+    window.scrollTo(0, 0);
+  }
+  $$("[data-go]").forEach((b) => b.addEventListener("click", () => go(b.dataset.go)));
+  $$(".seg").forEach((seg) => $$("button", seg).forEach((b) => b.addEventListener("click", () => $$("button", seg).forEach((x) => x.classList.toggle("on", x === b)))));
+  $$(".x").forEach((b) => b.addEventListener("click", () => b.closest(".crit").remove()));
+  $$("#want button").forEach((b) => b.addEventListener("click", () => {
+    $$("#want button").forEach((x) => x.classList.toggle("on", x === b));
+    const n = Number(b.textContent);
+    $("#wantN").textContent = $("#wantN2").textContent = n;
+    $("#cap").textContent = $("#cap2").textContent = n * 8;
+  }));
+  $("#srcToggle").addEventListener("click", () => { const l = $("#srcList"); l.style.display = l.style.display === "none" ? "block" : "none"; });
+  $$("#tabs button").forEach((b) => b.addEventListener("click", () => {
+    $$("#tabs button").forEach((x) => x.classList.toggle("on", x === b));
+    $$("[data-pane]").forEach((p) => (p.style.display = p.dataset.pane === b.dataset.tab ? "block" : "none"));
+  }));
+
+  // The second screen plays a search: three rounds, the counts rising, fits appearing.
+  const STEPS = [
+    { found: 20, alive: 18, fit: 2, unclear: 5, no: 11, round: "Round 1 of up to 4 · Newark", log: "Looked in Newark: 20 found on map listings, 18 are working businesses.", biz: ["Harrow Sheet Metal Co.", "Newark, NJ", "Fits · 4 of 4"] },
+    { found: 31, alive: 28, fit: 4, unclear: 8, no: 16, round: "Round 1 of up to 4 · Newark", log: "Web search for \"metal fabrication company New Jersey\": 11 more.", biz: ["Pine Brook Precision", "Riverdale, NJ", "Fits · 4 of 4"] },
+    { found: 31, alive: 28, fit: 4, unclear: 8, no: 16, round: "Round 2 of up to 4 · towns around Newark", log: "4 of 10 so far. Not enough: looking in Elizabeth, Jersey City and Paterson." },
+    { found: 49, alive: 45, fit: 7, unclear: 13, no: 25, round: "Round 2 of up to 4 · towns around Newark", log: "18 more found. Read a second page for 9 businesses where hiring was not on the first.", biz: ["Garret Alloy Works", "Fairfield, NJ", "Fits · 3 of 4"] },
+    { found: 49, alive: 45, fit: 7, unclear: 13, no: 25, round: "Round 3 of up to 4 · another description", log: "7 of 10 so far. Trying \"precision sheet metal manufacturer\"." },
+    { found: 64, alive: 59, fit: 10, unclear: 16, no: 33, round: "Done", log: "10 found. Stopped: you have as many as you asked for.", biz: ["Tidewater Machine &amp; Weld", "Linden, NJ", "Fits · 4 of 4"] },
+  ];
+  function show(i) {
+    const s = STEPS[i];
+    $("#rFound").textContent = s.found; $("#rAlive").textContent = s.alive; $("#rFit").textContent = $("#rFit2").textContent = s.fit; $("#rUnclear").textContent = s.unclear; $("#rNo").textContent = s.no;
+    $("#rUsed").textContent = s.alive + (i > 2 ? 5 : 0); $("#rBar").style.width = s.fit * 10 + "%"; $("#rRound").textContent = s.round;
+    $("#rLog").insertAdjacentHTML("afterbegin", `<li><time>${i + 1} min</time><span>${s.log}</span></li>`);
+    if (s.biz) {
+      if ($("#rList p")) $("#rList").innerHTML = "";
+      $("#rList").insertAdjacentHTML("afterbegin", `<div class="biz"><div class="top"><div><div class="name">${s.biz[0]}</div><div class="meta">${s.biz[1]}</div></div><span class="tag t-ok">${s.biz[2]}</span></div></div>`);
+    }
+  }
+  function play(still) {
+    $("#rLog").innerHTML = ""; $("#rList").innerHTML = '<p class="muted" style="margin:0">They appear here as they are found.</p>';
+    if (still) return [0, 1, 2, 3].forEach(show);
+    let i = 0; show(0);
+    timer = setInterval(() => { i++; if (i >= STEPS.length) { clearInterval(timer); setTimeout(() => go("result"), 1600); return; } show(i); }, 1700);
+  }
+  const first = new URLSearchParams(location.search).get("screen");
+  if (first) go(first);
+</script>
+</body>
+</html>

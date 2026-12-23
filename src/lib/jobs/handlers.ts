@@ -83,7 +83,10 @@ export async function handleDiscoverSearch(job: JobRow, progress: ProgressFn, si
   const t0 = Date.now();
   let run: RunOutcome;
   try {
-    run = await runDiscovery(db, search, { signal, onProgress: (m) => progress({ message: m }) });
+    // The number asked for is worked towards, except where a search's cost is promised beforehand: the
+    // idea-first flow (a confirmed run with its ceilings) and the searches the product starts on its own.
+    const fill = !filters.auto && !isIdeas(await getSettings());
+    run = await runDiscovery(db, search, { signal, onProgress: (m) => progress({ message: m }), fill });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     await db.update(searches).set({ status: "failed", error: msg, updatedAt: nowIso() }).where(eq(searches.id, searchId));

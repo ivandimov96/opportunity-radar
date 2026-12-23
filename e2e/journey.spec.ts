@@ -453,135 +453,89 @@ test("end-to-end journey: review, approve, send, pipeline", async ({ page }) => 
   await expect(page.locator("#autopilot input[name=sendMode][value=manual]")).toBeChecked();
 });
 
-test("new search form takes any kind of business in plain words and says what the search will cost", async ({ page }) => {
+test("finding businesses: a filter panel with every setting, no cost, and research only when asked", async ({ page }) => {
   await page.goto("/searches/new");
-  // No list of sources to choose from: the form says so when search is not set up (no key in the test environment).
-  await expect(page.getByRole("checkbox", { name: "Google Maps" })).toHaveCount(0);
-  await expect(page.getByRole("checkbox", { name: /Foursquare/ })).toHaveCount(0);
-  await expect(page.getByText("Search is not set up yet")).toBeVisible();
-  // Any kind of business, typed; the cost follows the choices.
+  await expect(page.getByRole("heading", { name: "Find businesses" })).toBeVisible();
+  // Every group of settings is there; a closed one says what is set.
+  for (const group of ["Business type", "Location", "Results", "Quality", "Leave out", "Fit check", "Research", "Details"]) await expect(page.getByRole("button", { name: new RegExp(`^${group}`) })).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Research/ })).toContainText("List only");
+  // No list of sources, no cost, no credits.
+  await expect(page.getByText(/Expected cost|search credits/)).toHaveCount(0);
+  await expect(page.getByText("Search is not set up yet")).toBeVisible(); // no key in the test environment
+  await expect(page.getByRole("button", { name: "Find businesses" })).toBeDisabled();
+  // Business type starts from the last search (a ready-made type, with its sub-categories); any kind can be typed or chosen.
   const kind = page.getByLabel("Kind of business");
-  await kind.fill("sign makers");
-  const cost = page.getByLabel("Expected cost");
-  // Only the pages the number asked for needs are read: up to 20 is one page (3 credits), 60 is three.
-  await page.getByRole("radio", { name: /Up to 20/ }).click();
-  await expect(cost).toContainText("3 search credits");
-  await page.getByRole("radio", { name: /Up to 60/ }).click();
-  await expect(cost).toContainText("9 search credits");
-  await page.getByRole("radio", { name: /Up to 20/ }).click();
-  await expect(cost).toContainText("3 search credits");
-  await expect(cost).toContainText("Research, up to 20");
-  await page.getByRole("radio", { name: /^Save them/ }).click(); // research off: only the search itself costs something
-  await expect(cost).toContainText("not started");
-  await expect(cost).toContainText("Total");
-  await expect(page.locator('input[name="autoInvestigate"]')).toHaveValue("off");
-  await expect(page.locator('input[name="autoSave"]')).toHaveValue("on");
-  await page.getByRole("radio", { name: /^Show me the list/ }).click();
-  await expect(page.locator('input[name="autoSave"]')).toHaveValue("off");
-  await page.getByRole("radio", { name: /^Save and research/ }).click();
-  await expect(page.locator('input[name="autoInvestigate"]')).toHaveValue("on");
-  await expect(page.getByText("The search will look for sign makers, exactly as written.")).toBeVisible();
-  // Ideas by field fill the box; typing part of a word offers the matching ones.
+  const city = page.locator('input[name="city"]');
+  await expect(kind).toHaveValue(/automotive repair/i);
+  await page.getByRole("button", { name: /Tire shops/ }).click();
+  await expect(page.locator('input[name="segments"]')).toHaveCount(1);
+  await page.getByRole("button", { name: "Categories" }).click();
   await page.getByRole("tab", { name: "Professional services" }).click();
   await page.getByRole("button", { name: "Accountants" }).click();
   await expect(kind).toHaveValue("accountants");
-  await kind.fill("roof");
-  await page.getByLabel("Matching ideas").getByRole("button", { name: "Roofers" }).click();
-  await expect(kind).toHaveValue("roofers");
-  await page.getByRole("button", { name: "Clear the field" }).click();
-  await expect(kind).toHaveValue("");
-  // Nothing chosen: the summary says what is missing and shows no table of zeros.
-  const summary = page.getByLabel("Your choices");
-  await expect(summary).toContainText("Choose a kind of business");
-  await expect(summary).toContainText("Choose a city");
-  await expect(page.getByText("Shown once you choose a kind of business.")).toBeVisible();
-  // The full list by field, narrowed by its own filter; a type from it fills the box, and words not in it can still be used.
-  await page.getByRole("button", { name: /^All types \(\d+\)$/ }).click();
-  await page.getByLabel("Filter all types").fill("rental");
-  const all = page.getByLabel("All types", { exact: true });
-  await expect(all.getByRole("button", { name: "Dumpster rental" })).toBeVisible();
-  await expect(all.getByRole("button", { name: "Accountants" })).toHaveCount(0);
-  await all.getByRole("button", { name: "Tent rentals" }).click();
+  await expect(page.locator('input[name="segments"]')).toHaveCount(0);
+  await page.getByRole("button", { name: "Categories" }).click();
+  await page.getByLabel("Search the categories").fill("rental");
+  await page.getByLabel("Categories").getByRole("button", { name: "Tent rentals" }).click();
   await expect(kind).toHaveValue("tent rentals");
-  await page.getByLabel("Filter all types").fill("alpaca trekking");
-  await page.getByRole("button", { name: "use “alpaca trekking”" }).click();
+  await page.getByRole("button", { name: "Categories" }).click();
+  await page.getByLabel("Search the categories").fill("alpaca trekking");
+  await page.getByRole("button", { name: "Use “alpaca trekking”" }).click();
   await expect(kind).toHaveValue("alpaca trekking");
-  await kind.fill("");
-  // Typing a word a ready-made type covers offers that type; it is never switched on its own.
-  await kind.fill("dentist");
-  await page.getByRole("button", { name: "Dental clinics" }).first().click();
-  await expect(page.getByRole("button", { name: "Orthodontics" })).toBeVisible();
-  // Any country: regions load for the chosen one and the city list follows.
-  await page.locator('select[name="country"]').selectOption("DE");
-  await expect(page.locator('select[name="region"] option', { hasText: "Bavaria" })).toHaveCount(1);
-  await page.locator('input[name="city"]').fill("Münch");
-  await expect(page.getByRole("option", { name: /Munich|München/ }).first()).toBeVisible();
-});
-
-test("where: allowed countries first, city shortcuts, the region follows the city, and a repeat is announced", async ({ page }) => {
-  await page.goto("/searches/new");
-  const city = page.locator('input[name="city"]');
-  const region = page.locator('select[name="region"]');
-  // The form opens on the last search (auto repair, Texas) with no city filled in: the city is always chosen anew.
-  await expect(city).toHaveValue("");
-  // No country limit is set: every country is offered alike, and none carries a warning.
-  await expect(page.locator('select[name="country"] optgroup')).toHaveCount(1);
-  // The largest cities are one click away; the one already searched for this kind of business is marked, and the next one is offered.
-  const largest = page.getByLabel("Largest cities");
-  await expect(largest.getByRole("button", { name: /Houston/ })).toBeVisible();
-  await expect(largest.getByRole("button", { name: /Austin/ })).toHaveAttribute("title", /Searched .*4 added/);
-  await expect(page.getByText("Next one you have not searched for automotive repair:")).toBeVisible();
-  await largest.getByRole("button", { name: /Austin/ }).click();
-  await expect(city).toHaveValue("Austin");
-  await expect(page.getByText(/You searched for automotive repair in Austin/)).toBeVisible();
-  await expect(page.getByText(/Austin, Texas, United States · about .* people\. The search covers the whole city: about \d+ miles around the center\./)).toBeVisible();
+  await kind.fill("sign makers");
+  await expect(page.locator('input[name="customCategory"]')).toHaveValue("sign makers");
+  // Location: a city one press away, and its state comes with it; a name typed but not picked is flagged.
+  await page.getByLabel("Largest cities").getByRole("button", { name: "Chicago" }).click();
+  await expect(city).toHaveValue("Chicago");
+  await expect(page.locator('select[name="region"]')).toHaveValue("IL");
   await expect(page.locator('input[name="centerLat"]')).not.toHaveValue("");
-  // Another kind of business in the same city is not a repeat.
-  await page.getByLabel("Kind of business").fill("sign makers");
-  await expect(page.getByText(/You searched for/)).toHaveCount(0);
-  // Without a state the city list covers the whole country, and picking a city fills its state in.
-  await region.selectOption("");
+  await page.locator('select[name="region"]').selectOption("");
   await city.fill("Minneap");
-  await page.getByRole("option", { name: /Minneapolis, Minnesota/ }).click();
-  await expect(region).toHaveValue("MN");
-  await expect(city).toHaveValue("Minneapolis");
-  await expect(page.getByText(/Minneapolis, Minnesota, United States · about/)).toBeVisible();
-  // A name typed but not picked is flagged; typing it in full and leaving the field picks it.
-  await city.fill("Rochest");
-  await expect(page.getByText(/“Rochest” is not picked from the list yet/)).toBeVisible();
-  await city.fill("Rochester");
-  await expect(page.getByRole("option", { name: /Rochester/ }).first()).toBeVisible();
-  await page.getByLabel("Kind of business").click();
-  await expect(page.getByText(/Rochester, Minnesota, United States · about/)).toBeVisible();
-  // "Around the center" starts from a distance that fits the city, said in miles in the United States.
-  await page.getByText("Around the center", { exact: true }).click();
-  await expect(page.getByText(/The search covers \d+ miles? around the center\./)).toBeVisible();
-  // The same search in more cities at once: each is a search of its own, and the cost covers all of them.
-  await page.getByRole("radio", { name: /Up to 20/ }).click();
-  const also = page.getByLabel("Also search");
-  await also.getByRole("button", { name: /Saint Paul/ }).click();
-  await also.getByRole("button", { name: /Duluth/ }).click();
-  const cost = page.getByLabel("Expected cost");
-  await expect(cost).toContainText("Finding them, 3 searches");
-  await expect(cost).toContainText("9 search credits");
-  await expect(page.getByText(/3 cities: Rochester, Saint Paul, Duluth/)).toBeVisible();
-  await expect(page.getByLabel("Your choices")).toContainText("Rochester and 2 more cities");
-  await expect(page.getByLabel("Your choices")).toContainText("Up to 20 in each city");
-  await expect(page.locator('input[name="moreCities"]')).toHaveValue(/Saint Paul.*Duluth/);
-  await page.getByRole("button", { name: "Only Rochester" }).click();
-  await expect(cost).toContainText("3 search credits");
-  // Review limits narrow the list to active businesses.
-  await page.getByRole("button", { name: "20+" }).click();
+  await expect(page.getByText("Pick it from the list.")).toBeVisible();
+  await page.getByRole("option", { name: /Minneapolis/ }).first().click();
+  await expect(page.locator('select[name="region"]')).toHaveValue("MN");
+  // The same kind in a city searched before is said; another kind there is not a repeat.
+  await kind.fill("automotive repair");
+  await page.locator('select[name="region"]').selectOption("TX");
+  await page.getByLabel("Largest cities").getByRole("button", { name: "Austin" }).click();
+  await expect(page.getByText(/Searched .*Only businesses you do not have yet are added\./)).toBeVisible();
+  await kind.fill("sign makers");
+  await expect(page.getByText(/Only businesses you do not have yet are added/)).toHaveCount(0);
+  // Area and more cities.
+  await page.getByRole("radio", { name: "Around the center" }).click();
+  await expect(page.locator('input[name="areaMode"]')).toHaveValue("radius");
+  await page.getByLabel("Also search").getByRole("button", { name: /Houston/ }).click();
+  await expect(page.locator('input[name="moreCities"]')).toHaveValue(/Houston/);
+  await expect(page.getByRole("button", { name: "Find in 2 cities" })).toBeVisible();
+  // Results: 20 to 100.
+  await page.getByRole("button", { name: /^Results/ }).click();
+  await expect(page.getByRole("radiogroup", { name: "Businesses to find" }).getByRole("radio")).toHaveText(["20", "40", "60", "80", "100"]);
+  await page.getByRole("radio", { name: "100", exact: true }).click();
+  await expect(page.locator('input[name="maxResults"]')).toHaveValue("100");
+  // Quality and what to leave out.
+  await page.getByRole("button", { name: /^Quality/ }).click();
+  await page.getByRole("radio", { name: "20+" }).click();
   await expect(page.locator('input[name="minReviews"]')).toHaveValue("20");
-  await page.getByRole("button", { name: "4★" }).click();
+  await page.getByRole("radio", { name: "4★+", exact: true }).click();
   await expect(page.locator('input[name="minRating"]')).toHaveValue("4");
-  // Any country can be searched and emailed; its region word is its own.
-  await page.locator('select[name="country"]').selectOption("GB");
-  await expect(page.getByText(/You limited emailing/)).toHaveCount(0);
-  await expect(page.locator('label[for="region"]')).toContainText("Nation");
-  await page.getByLabel("Largest cities").getByRole("button", { name: /Birmingham/ }).click();
-  await expect(city).toHaveValue("Birmingham");
-  await expect(region).toHaveValue("ENG");
+  await page.getByRole("button", { name: /^Leave out/ }).click();
+  const noSite = page.getByRole("switch", { name: "Leave out businesses without a website" });
+  const before = await noSite.getAttribute("aria-checked");
+  await noSite.click();
+  await expect(noSite).toHaveAttribute("aria-checked", before === "true" ? "false" : "true");
+  // A search only lists unless research is switched on; the panel on the right repeats the whole search.
+  await expect(page.locator('input[name="autoInvestigate"]')).toHaveValue("off");
+  await expect(page.locator('input[name="fitCheck"]')).toHaveValue("off");
+  const summary = page.getByLabel("Your search");
+  await expect(summary).toContainText("sign makers");
+  await expect(summary).toContainText("Up to 100 in each city");
+  await expect(summary).toContainText("20+ reviews · 4★ or better");
+  await expect(summary).toContainText("List only");
+  // Any country: the city list follows it.
+  await page.locator('select[name="country"]').selectOption("DE");
+  await expect(city).toHaveValue("");
+  await city.fill("Münch");
+  await expect(page.getByRole("option", { name: /Munich|München/ }).first()).toBeVisible();
 });
 
 test("loading: the radar greets on arrival only; the dashboard and the to-do list show their outline", async ({ page, context }) => {
@@ -622,38 +576,6 @@ test("businesses: the filters offer what the data holds, and narrow the list", a
   await expect(page.locator("tbody tr", { hasText: "Barton Creek Auto Care" })).toHaveCount(1);
   await page.goto("/businesses?range=all&q=no-such-kind");
   await expect(page.locator("tbody tr")).toHaveCount(0);
-});
-
-test("search form validates inline, keeps values and suggests cities by state", async ({ page }) => {
-  await page.goto("/searches/new");
-  // Sub-category chips narrow the search; each one is its own query, and the cost says so.
-  const cost = page.getByLabel("Expected cost");
-  await page.getByRole("radio", { name: /Up to 60/ }).click();
-  await page.getByRole("button", { name: /Tire shops/ }).click();
-  await expect(cost).toContainText("9 search credits");
-  await page.getByRole("button", { name: /Transmission specialists/ }).click();
-  await expect(cost).toContainText("18 search credits");
-  await page.getByRole("button", { name: /Transmission specialists/ }).click();
-  // City suggestions follow the selected state (bundled GeoNames data, no network).
-  await page.locator('select[name="region"]').selectOption("MN");
-  const city = page.locator('input[name="city"]');
-  await city.fill("Aus");
-  await expect(page.getByRole("option", { name: /Austin, Minnesota/ })).toBeVisible();
-  await page.getByRole("option", { name: /Austin, Minnesota/ }).click();
-  await expect(city).toHaveValue("Austin");
-  await expect(page.locator('input[name="centerLat"]')).toHaveValue(/^43\.66/); // the centre comes with the chosen city
-  await page.getByLabel("Around the center").check();
-  // Invalid: no city, bad radius.
-  await city.fill("");
-  await page.locator("#radiusKm").fill("500"); // miles here; sent as kilometres
-  await page.getByRole("radio", { name: /Up to 40/ }).click();
-  await page.getByRole("button", { name: /Start search/ }).click();
-  await expect(page.getByText(/things? to fix/).first()).toBeVisible(); // callout at the top and the note under the button
-  await expect(page.getByText(/Enter a city: sources are read city by city/)).toBeVisible();
-  await expect(page.getByText(/Radius must be at most 100 km/)).toBeVisible();
-  await expect(page.locator('input[name="maxResults"]')).toHaveValue("40");
-  await expect(page.locator('select[name="region"]')).toHaveValue("MN");
-  await expect(page.getByRole("button", { name: /Tire shops/ })).toHaveAttribute("aria-pressed", "true");
 });
 
 test("mobile layout exposes navigation and the primary action", async ({ page }) => {
@@ -830,10 +752,9 @@ test.describe("accounts", () => {
   });
 });
 
-test("offers: a second thing to sell is added in Settings, and a search says which offer it is for and what to look for", async ({ page }) => {
-  // With one offer there is nothing to choose: the search form only asks what the research should look for.
+test("offers: a second thing to sell is added in Settings, and a search says which offer it is for", async ({ page }) => {
+  // With one offer there is nothing to choose.
   await page.goto("/searches/new");
-  await expect(page.getByLabel(/What should the research look for\?/)).toBeVisible();
   await expect(page.getByLabel("This search is for")).toHaveCount(0);
   // A second offer, described like the first.
   await page.goto("/settings?tab=sender&step=offer");
@@ -850,10 +771,11 @@ test("offers: a second thing to sell is added in Settings, and a search says whi
   await expect(page.locator("#offers")).toContainText("Website care plan");
   // Now a search names the offer it is for.
   await page.goto("/searches/new");
+  await page.getByRole("button", { name: /^Details/ }).click();
   const choice = page.getByLabel("This search is for");
   await expect(choice.locator("option")).toHaveText(["Main offer", "Website care plan"]);
   await choice.selectOption({ label: "Website care plan" });
-  await expect(page.getByText("A monthly plan: we keep the website updated, backed up and fast.")).toBeVisible();
+  await expect(choice).toHaveValue(/.+/);
   // An offer without a description is not kept, and the page says so.
   await page.goto("/settings?tab=sender&step=offer");
   await page.getByRole("button", { name: "Add another offer" }).click();

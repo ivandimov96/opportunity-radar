@@ -187,7 +187,10 @@ async function scheduleWorkspace(ws: string, hasMailbox: boolean, now: Date, out
       const next = await db
         .select({ id: businesses.id, workspaceId: businesses.workspaceId })
         .from(businesses)
-        .where(and(eq(businesses.status, "new"), isNotNull(businesses.website), ne(businesses.kind, "chain"), isNull(businesses.investigatedAt)))
+        // A business found by a search a person started is researched by that search's own choice ("List only",
+        // "the best 10") or by hand, never here: otherwise "List only" would be researched a minute later. What
+        // is researched on its own is what the product found on its own, and what was brought in without a search.
+        .where(and(eq(businesses.status, "new"), isNotNull(businesses.website), ne(businesses.kind, "chain"), isNull(businesses.investigatedAt), sql`not exists (select 1 from search_results sr join searches s on s.id = sr.search_id where sr.business_id = ${businesses.id} and coalesce(s.filters ->> 'auto', 'false') <> 'true')`))
         .orderBy(desc(businesses.leadScore))
         .limit(room);
       for (const b of next) {

@@ -1589,3 +1589,37 @@ Decided:
 
 Not decided: the rollout, the numbers in `src/lib/ideas/policy.ts` (hypotheses of a pilot), and prices.
 Not proven: none of the new prompts has met a real model.
+
+## D89. A search works towards its number, can count only what fits, and is set from a filter panel (2026-12-23)
+
+One live search of 10 businesses on 2026-12-23 produced none that fit: the search knew only a category and a
+town, and the first check of fit was the full research. An experiment on 93 businesses followed (the record
+and its figures: `docs/proposals/search-investigation.md`).
+
+Decided:
+- The number a search is asked for is a target. When the filters leave too few, the map source reads on:
+  further pages of the city, then the nearest towns (up to 4, within 40 km), never more than three times the
+  pages the number needs. A distance the person set is kept to. The result says how many were found, where
+  it looked and why it stopped (`searches.stats.fill`).
+- Not for searches whose cost is promised beforehand: the idea-first flow and the searches the product
+  starts on its own read only the pages their number needs, as before.
+- A search may count only businesses that fit (`filters.fitCheck`, off by default): each one that passes the
+  filters is checked on its website against the criteria before it counts (`src/lib/discovery/screen.ts`,
+  prompt `screen-1`). Two criteria are built in (it is the kind looked for; the website is its own); up to
+  six lines are the person's, each required or wished for. Fixed rules decide: every yes or no needs a quote
+  found word for word in the listing, the page or its links; only the built-in criteria can rule a business
+  out; a person's own line is shown or not shown, never held against a business. Why the last: live, seven
+  of thirty were "not hiring" on quotes that said nothing about hiring.
+- A search checks at most three websites for each business asked for, 90 at most. Every check is kept
+  (`candidate_checks`) and one made for the same criteria and website within 30 days is used again.
+- A business found by a search a person started is researched by that search's own choice or by hand, never
+  by the scheduler: otherwise "List only" was researched a minute later.
+- The search form is a filter panel: every setting the engine takes, in groups that show their value when
+  closed. A search lists up to 20, 40, 60, 80 or 100 (`SERPER_MAX_PAGES` now defaults to 5). Research is
+  never the default. No cost is shown: the figures were not reliable.
+
+Not decided: whether a check counts against a plan (it does not now), web search by description and job
+postings as further sources, and the prices of those.
+Not proven: `screen-1` ran live once (30 websites, 3 fit, all three right by reading); pages 4 and 5 of the
+map source and the nearby towns have not been needed by a live search yet. The page a check reads is not
+reused by the research that follows.

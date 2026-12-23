@@ -29,7 +29,8 @@ const EnvSchema = z.object({
   /** Serper (google.serper.dev): Google Maps listings. Free sign-up credits (2,500) do not renew; a maps page costs 3 credits. */
   SERPER_API_KEY: z.string().optional(),
   SERPER_CREDIT_BUDGET: z.coerce.number().int().min(1).default(2500),
-  SERPER_MAX_PAGES: z.coerce.number().int().min(1).max(6).default(3),
+  // Five pages of 20 listings: a search may be asked for up to 100 businesses.
+  SERPER_MAX_PAGES: z.coerce.number().int().min(1).max(6).default(5),
   SERPER_CACHE_DAYS: z.coerce.number().int().min(1).max(365).default(30),
   /** Web search used to locate websites for businesses that have none on record. auto = Brave when keyed, otherwise none (verified domain guesses only). duckduckgo = keyless HTML endpoint, opt-in (bot challenges observed). */
   WEB_SEARCH_PROVIDER: z.enum(["auto", "brave", "duckduckgo", "off"]).default("auto"),

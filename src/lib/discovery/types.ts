@@ -84,6 +84,31 @@ export interface ProviderResult {
   cached?: "all" | "some" | "none";
   /** Source release or snapshot used. */
   release?: string | null;
+  /** Set when the source was asked to fill the number (`DiscoverOptions.enough`). */
+  fill?: FillReport;
+}
+
+/** How a source went about reaching the number of businesses asked for. */
+export interface FillReport {
+  /** Pages of listings read (from the source or the local cache), and the most this search was allowed. */
+  pagesRead: number;
+  pageCeiling: number;
+  /** Where it looked, in order: the city of the search, then the towns around it. */
+  places: string[];
+  /** reached: enough passed the filters · exhausted: nowhere left to look · ceiling: the page limit · budget: the credits ran out. */
+  stopped: "reached" | "exhausted" | "ceiling" | "budget";
+}
+
+export interface DiscoverOptions {
+  signal?: AbortSignal;
+  onProgress?: (msg: string) => void;
+  /**
+   * Asked after every page with everything collected so far: true once enough of it passes the search's
+   * filters. When given, the source keeps reading (further pages, then the towns around) until it says yes,
+   * nothing is left, or the page limit of the search is reached. Without it, a source reads only the pages
+   * the number asked for needs.
+   */
+  enough?: (candidates: BusinessCandidate[]) => Promise<boolean>;
 }
 
 export interface DiscoveryProvider {
@@ -96,7 +121,7 @@ export interface DiscoveryProvider {
   futurePurpose?: string;
   attribution: string;
   isAvailable(): { available: boolean; reason?: string };
-  discover(query: DiscoveryQuery, opts?: { signal?: AbortSignal; onProgress?: (msg: string) => void }): Promise<ProviderResult>;
+  discover(query: DiscoveryQuery, opts?: DiscoverOptions): Promise<ProviderResult>;
 }
 
 export class ProviderError extends Error {
