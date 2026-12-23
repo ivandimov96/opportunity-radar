@@ -37,6 +37,18 @@ const items: { href: string; label: string; icon: IconName; hint: string; also?:
   { href: "/settings", label: "Settings", icon: "settings", hint: "Sender, mailbox, limits and automation", also: ["/system"] },
 ];
 
+/**
+ * The idea-first flow (docs/REDESIGN.md): four places, named for what is done there. The older pages stay
+ * where they were and are reached from these (their addresses still work).
+ */
+const ideaItems: typeof items = [
+  { href: "/", label: "Today", icon: "home", hint: "Replies and commitments first, then ideas to review and emails to decide", also: ["/todo"], count: "todo", countHint: "due today or overdue" },
+  { href: "/find", label: "Find", icon: "target", hint: "Your offer, a sample and what each run found", also: ["/ideas", "/searches", "/import", "/setup"] },
+  { href: "/businesses", label: "Saved", icon: "building", hint: "Chosen ideas, what you are watching, missing contacts and what you passed on" },
+  { href: "/outreach", label: "Conversations", icon: "mail", hint: "Replies, drafts, sent emails and deals", also: ["/pipeline"], count: "pipeline", countHint: "to answer" },
+  { href: "/settings", label: "Settings", icon: "settings", hint: "Offer, voice, sender, mailbox and usage", also: ["/system", "/account"] },
+];
+
 /** What to do about each thing that is still to set up, in the words of a to-do. */
 const SETUP_ACTION: Record<string, string> = {
   Mailbox: "Connect your mailbox",
@@ -46,7 +58,7 @@ const SETUP_ACTION: Record<string, string> = {
   "AI key": "Set up the AI",
 };
 
-export function AppShell({ user, counts, setup = [], serverless = false, development = false, children }: { user?: { name: string; email: string }; counts?: NavCounts; setup?: SetupGap[]; serverless?: boolean; /** Not the live product: said beside the name, so the two are never taken for each other. */ development?: boolean; children: React.ReactNode }) {
+export function AppShell({ user, counts, setup = [], serverless = false, development = false, ideas = false, children }: { user?: { name: string; email: string }; counts?: NavCounts; setup?: SetupGap[]; serverless?: boolean; /** The workspace is on the idea-first flow: its four places are the navigation. */ ideas?: boolean; /** Not the live product: said beside the name, so the two are never taken for each other. */ development?: boolean; children: React.ReactNode }) {
   const path = usePathname();
   const [open, setOpen] = useState(false);
   useEffect(() => setOpen(false), [path]);
@@ -70,7 +82,7 @@ export function AppShell({ user, counts, setup = [], serverless = false, develop
         </button>
       </div>
       <nav className="flex-1 overflow-y-auto px-3 pt-3 border-t border-line space-y-1">
-        {items.map((it) => {
+        {(ideas ? ideaItems : items).map((it) => {
           const active = isActive(it.href, it.also);
           const n = it.count ? (counts?.[it.count] ?? 0) : 0;
           return (

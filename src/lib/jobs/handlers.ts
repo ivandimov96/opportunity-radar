@@ -44,6 +44,10 @@ import { getPlaybook, type OpportunityCategory } from "@/lib/industries";
 import { filtersOf } from "@/lib/search-input";
 import { advanceStageIfBehind, ensureProspect, logActivity, markResearching, syncStageWithVerdict } from "@/lib/pipeline/prospects";
 import { enqueueJob, type JobRow } from "./queue";
+import { isIdeas, ScopeRequiredError } from "@/lib/flow";
+import { getRun, placeDone, releasePlace, runForSearch, runIsOpen, takePlace, whyClosed } from "@/lib/ideas/runs";
+import { finishWithIdeas, recordNoEmailStop } from "@/lib/ideas/finish";
+import { recordEvent } from "@/lib/ideas/events";
 import { assertBusinessInWorkspace, businessInWorkspace, workspaceId } from "@/lib/workspace";
 
 export type ProgressFn = (p: { message?: string; done?: number; total?: number }) => void;
@@ -93,14 +97,21 @@ export async function handleDiscoverSearch(job: JobRow, progress: ProgressFn, si
   let queued = 0;
   if (run.investigable.length && !isFirecrawlConfigured()) note(`${run.investigable.length} lead(s) qualify for investigation, but FIRECRAWL_API_KEY is not set; set it and use "Investigate all"`);
   else {
-    for (const t of run.investigable.slice(0, filters.autoInvestigateLimit ?? run.investigable.length)) {
-      const full = await tryInvestigation(t.id);
-      if (full) {
-        note(full);
-        break;
+    // The idea-first flow researches only under a confirmed run, and never more than its places: a search
+    // without one lists what it found and stops there. Nothing refills a run.
+    const ideas = isIdeas(await getSettings());
+    const sample = ideas ? await runForSearch(searchId) : null;
+    if (ideas && (!sample || !runIsOpen(sample))) note(run.investigable.length ? `${run.investigable.length} result(s) could be researched; nothing was, because no run is confirmed for this search` : "Nothing to research");
+    else
+      for (const t of run.investigable.slice(0, sample ? sample.maxResearch : (filters.autoInvestigateLimit ?? run.investigable.length))) {
+        const full = await tryInvestigation(t.id, "auto", { runId: sample?.id ?? null });
+        if (full) {
+          note(full);
+          break;
+        }
+        queued++;
       }
-      queued++;
-    }
+    if (ideas && sample) await recordEvent("found", { runId: sample.id, unit: `run:${sample.id}` }, { listed: stats.total, queued });
   }
   stats.queuedForInvestigation = queued;
   stats.durationMs = Date.now() - t0;
@@ -125,23 +136,37 @@ export type InvestigateMode = "auto" | "recrawl" | "reanalyze";
  * As `enqueueInvestigation`, for the places that queue research on someone's behalf: a full plan is an answer,
  * not an error. Returns null when it was queued, otherwise the reason nothing was.
  */
-export async function tryInvestigation(businessId: string, mode: InvestigateMode = "auto"): Promise<string | null> {
+export async function tryInvestigation(businessId: string, mode: InvestigateMode = "auto", opts: { runId?: string | null } = {}): Promise<string | null> {
   try {
-    await enqueueInvestigation(businessId, mode);
+    await enqueueInvestigation(businessId, mode, opts);
     return null;
   } catch (err) {
-    if (err instanceof UsageLimitError) return err.message;
+    if (err instanceof UsageLimitError || err instanceof ScopeRequiredError) return err.message;
     throw err;
   }
 }
 
-export async function enqueueInvestigation(businessId: string, mode: InvestigateMode = "auto") {
+/**
+ * Queues research on one business. In the idea-first flow it needs a place in a confirmed run
+ * (src/lib/ideas/runs.ts): whoever calls without one (an import, a list action, the scheduler, an older
+ * page) is told so and nothing is queued. The place is taken before the job exists and given back if the
+ * job turns out to be there already.
+ */
+export async function enqueueInvestigation(businessId: string, mode: InvestigateMode = "auto", opts: { runId?: string | null } = {}) {
   await assertBusinessInWorkspace(businessId);
   // The plan's monthly research allowance: nothing is queued beyond it (the caller decides what to say).
   await assertRoom("research");
   const db = await getDb();
+  const runId = opts.runId ?? null;
+  if (isIdeas(await getSettings())) {
+    if (!runId) throw new ScopeRequiredError();
+    if (!(await takePlace(runId))) throw new ScopeRequiredError(whyClosed(await getRun(runId)));
+  }
   await db.update(businesses).set({ status: "queued", statusMessage: mode === "reanalyze" ? "Waiting to re-analyze stored pages" : "Waiting to be investigated", updatedAt: nowIso() }).where(eq(businesses.id, businessId));
-  return enqueueJob("investigate_business", { businessId, mode }, { idempotencyKey: `investigate:${businessId}` });
+  const queued = await enqueueJob("investigate_business", { businessId, mode, runId }, { idempotencyKey: `investigate:${businessId}` });
+  // Already waiting or running for this business: that job has its own place, this one is given back.
+  if (!queued.created && runId && isIdeas(await getSettings())) await releasePlace(runId);
+  return queued;
 }
 
 const NEEDS_FIRECRAWL = "Website research needs FIRECRAWL_API_KEY (Settings → Integrations); stored pages can still be re-analyzed";
@@ -188,6 +213,33 @@ export async function markJobTimedOut(job: JobRow, message: string) {
  *   score → qualify. Every step is bounded; failures are explicit.
  */
 export async function handleInvestigateBusiness(job: JobRow, progress: ProgressFn, signal: AbortSignal = new AbortController().signal) {
+  const ideas = isIdeas(await getSettings());
+  const runId = ideas ? ((job.payload.runId as string | null | undefined) ?? null) : null;
+  if (ideas) {
+    // Looked at again before anything is spent: a run that was stopped, or has lapsed, starts nothing more.
+    // A job that already began (a second try after an interruption) finishes what was paid for.
+    const run = runId ? await getRun(runId) : null;
+    if (!run || (job.attempts <= 1 && !runIsOpen(run))) {
+      const db = await getDb();
+      const why = whyClosed(run);
+      const businessId = String(job.payload.businessId);
+      const biz = await db.select({ investigatedAt: businesses.investigatedAt }).from(businesses).where(and(eq(businesses.id, businessId), eq(businesses.workspaceId, await workspaceId()))).then(firstRow);
+      if (biz) await db.update(businesses).set({ status: biz.investigatedAt ? "profiled" : "new", statusMessage: why.slice(0, 200), updatedAt: nowIso() }).where(eq(businesses.id, businessId));
+      if (run) await releasePlace(run.id);
+      throw new NonRetryableError(why);
+    }
+  }
+  try {
+    await investigateBusiness(job, progress, signal, { ideas, runId });
+    if (runId) await placeDone(runId);
+  } catch (err) {
+    // The place is used up once the research is over for good, however it ended. A try that will be repeated keeps it.
+    if (runId && (err instanceof NonRetryableError || job.attempts >= job.maxAttempts)) await placeDone(runId).catch(() => {});
+    throw err;
+  }
+}
+
+async function investigateBusiness(job: JobRow, progress: ProgressFn, signal: AbortSignal, flow: { ideas: boolean; runId: string | null }) {
   const db = await getDb();
   const businessId = String(job.payload.businessId);
   // The job runs as the workspace it was queued in: a business of another workspace is "not found".
@@ -335,6 +387,14 @@ export async function handleInvestigateBusiness(job: JobRow, progress: ProgressF
       await batch(writes);
       await logActivity(businessId, "system", `Research paused after ${fetched.length} page(s) and ${creditsUsed} Firecrawl credit(s): no public email address found.`, { investigationId: invId });
       await syncStageWithVerdict(businessId, "no_contact");
+      // The idea-first flow says what is known and what is not: no address, and fit still unknown.
+      if (flow.ideas) await recordNoEmailStop(biz, invId, flow.runId);
+      return;
+    }
+
+    // The idea-first flow goes its own way from here: ideas for the seller to judge, and no email on its own.
+    if (flow.ideas) {
+      await finishWithIdeas({ biz, invId, runId: flow.runId, fetched, failedCount: failed.length, detected, pageVersions, notes, creditsUsed, started, signal });
       return;
     }
 
@@ -533,6 +593,8 @@ export const MAX_OPPORTUNITIES = 3;
 export async function enqueueOutreach(businessId: string, opts: { step?: WrittenStep; feedback?: string | null } = {}) {
   const step = opts.step ?? 0;
   await assertBusinessInWorkspace(businessId);
+  // The idea-first flow writes through `writeForIdea` only (src/lib/ideas/drafts.ts): for an idea a person chose.
+  if (isIdeas(await getSettings())) throw new ScopeRequiredError("Nothing was written: choose an idea for this business first, then ask for its email.");
   return enqueueJob("generate_outreach", { businessId, step, feedback: opts.feedback ?? null }, { idempotencyKey: `outreach:${businessId}:${step}` });
 }
 
@@ -545,7 +607,8 @@ export async function maybeAutoDraft(businessId: string): Promise<boolean> {
   const cfg = getConfig();
   if (!cfg.ai.enabled) return false;
   const settings = await getSettings();
-  if (!settings.autoDraft) return false;
+  // The idea-first flow writes only for an idea the seller chose (`writeForIdea`): never on its own.
+  if (!settings.autoDraft || isIdeas(settings)) return false;
   const db = await getDb();
   const biz = await db.select().from(businesses).where(and(eq(businesses.id, businessId), eq(businesses.workspaceId, await workspaceId()))).then(firstRow);
   if (!biz || biz.verdict !== "qualified") return false;
@@ -571,6 +634,12 @@ export async function handleGenerateOutreach(job: JobRow, progress: ProgressFn, 
   if (!isWrittenStep(rawStep)) throw new NonRetryableError(`Step ${rawStep} is not written from research`);
   const step: WrittenStep = rawStep;
   const feedback = (job.payload.feedback as string | null) ?? null;
+  // The idea-first flow: one email for the idea the seller chose. A job queued the older way (no idea named)
+  // writes nothing for such a workspace.
+  if (isIdeas(await getSettings())) {
+    const { writeIdeaDraft } = await import("@/lib/ideas/drafts");
+    return writeIdeaDraft(job, progress, signal);
+  }
   const biz = await db.select().from(businesses).where(and(eq(businesses.id, businessId), eq(businesses.workspaceId, await workspaceId()))).then(firstRow);
   if (!biz) throw new NonRetryableError(`Business ${businessId} not found`);
   if (!cfg.ai.enabled) throw new NonRetryableError("Writing emails needs a model key (ANTHROPIC_API_KEY). Research and review work without it.");

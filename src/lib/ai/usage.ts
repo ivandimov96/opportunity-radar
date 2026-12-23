@@ -26,6 +26,9 @@ export const AI_PRICING_VERSION = "ai-2026-10";
  * token is never shorter than about three characters of ordinary text, and a first write to the cache costs
  * more than plain input), plus the whole output allowance.
  */
+/** Is this model on the price list? An unknown model is priced at the dearest known rate for a ceiling, and a preview says it does not know. */
+export const priceKnown = (model: string): boolean => Boolean(PRICING[model.replace(/^[a-z]+:/, "")]);
+
 export function maxCostUsd(model: string, requestChars: number, maxOutputTokens: number): number {
   const p = PRICING[model.replace(/^[a-z]+:/, "")] ?? { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 };
   return (Math.ceil(requestChars / 3) * Math.max(p.input, p.cacheWrite) + maxOutputTokens * p.output) / 1_000_000;

@@ -16,19 +16,30 @@ import type { JobType } from "./queue";
 const id = z.string().min(1).max(64).regex(/^[A-Za-z0-9_-]+$/, "an id");
 
 /** The current version of each contract. */
-export const JOB_VERSION: Record<JobType, number> = { discover_search: 1, investigate_business: 1, generate_outreach: 1, send_email: 1, sync_mailbox: 1, process_reply: 1 };
+export const JOB_VERSION: Record<JobType, number> = { discover_search: 1, investigate_business: 2, generate_outreach: 2, send_email: 1, sync_mailbox: 1, process_reply: 1, check_draft: 1 };
 
 const CONTRACTS = {
   discover_search: { 1: z.strictObject({ searchId: id }) },
-  investigate_business: { 1: z.strictObject({ businessId: id, mode: z.enum(["auto", "recrawl", "reanalyze"]).default("auto") }) },
+  investigate_business: {
+    1: z.strictObject({ businessId: id, mode: z.enum(["auto", "recrawl", "reanalyze"]).default("auto") }),
+    // `runId`: the confirmed, bounded run this research belongs to (src/lib/ideas/runs.ts). A job of version 1 has none.
+    2: z.strictObject({ businessId: id, mode: z.enum(["auto", "recrawl", "reanalyze"]).default("auto"), runId: id.nullable().default(null) }),
+  },
   // `feedback`: a short instruction from the operator for a rewrite ("shorter", "mention the booking page"), never an email's text.
-  generate_outreach: { 1: z.strictObject({ businessId: id, step: z.number().int().min(0).max(9).default(0), feedback: z.string().max(500).nullable().default(null) }) },
+  generate_outreach: {
+    1: z.strictObject({ businessId: id, step: z.number().int().min(0).max(9).default(0), feedback: z.string().max(500).nullable().default(null) }),
+    // `opportunityId`: the idea the seller chose (the idea-first flow writes only for a chosen idea).
+    2: z.strictObject({ businessId: id, step: z.number().int().min(0).max(9).default(0), feedback: z.string().max(500).nullable().default(null), opportunityId: id.nullable().default(null) }),
+  },
   send_email: { 1: z.strictObject({ draftId: id }) },
   sync_mailbox: { 1: z.strictObject({}) },
   process_reply: { 1: z.strictObject({ inboundId: id }) },
+  // Checks an edited email again. `digest` names the exact text that was frozen for the check: a result for
+  // an older text never lands on a newer one.
+  check_draft: { 1: z.strictObject({ draftId: id, digest: z.string().regex(/^[a-f0-9]{16,64}$/) }) },
 } satisfies Record<JobType, Record<number, z.ZodType>>;
 
-export type JobPayload<T extends JobType> = z.infer<(typeof CONTRACTS)[T][1]> & { v: number };
+export type JobPayload<T extends JobType> = Record<string, unknown> & { v: number; _type?: T };
 
 export class UnknownJobVersionError extends Error {}
 export class InvalidJobPayloadError extends Error {}

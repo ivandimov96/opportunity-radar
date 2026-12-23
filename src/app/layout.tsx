@@ -1,3 +1,4 @@
+import { ideasFlow } from "@/lib/flow";
 import "@/lib/request-workspace";
 import type { Metadata, Viewport } from "next";
 import "./globals.css";
@@ -56,6 +57,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
       </html>
     );
   const nav = await navStatus().catch(() => null);
+  const ideas = await ideasFlow().catch(() => false);
   return (
     <html lang="en" className={`${inter.variable} ${display.variable}`}>
       <body>
@@ -65,7 +67,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
         </Suspense>
         {/* Filtering, searching and saving leave you where you were on the page. */}
         <KeepScroll />
-        <AppShell user={{ name: user.name, email: user.email }} counts={nav?.counts} setup={nav?.setup} serverless={cfg.ephemeral} development={cfg.appEnv === "development"}>
+        <AppShell user={{ name: user.name, email: user.email }} counts={nav?.counts} setup={nav?.setup} serverless={cfg.ephemeral} development={cfg.appEnv === "development"} ideas={ideas}>
           {children}
         </AppShell>
       </body>

@@ -15,6 +15,7 @@ import { nowIso } from "@/lib/ids";
 import { businessIdsOf, draftInWorkspace, workspaceId } from "@/lib/workspace";
 import { logActivity } from "@/lib/pipeline/prospects";
 import { getState, setState, getSettings, type AppSettings } from "@/lib/settings";
+import { isIdeas } from "@/lib/flow";
 import { buildEvidencePack, type EvidencePack } from "./evidence";
 import { campaignInWorkspace } from "./campaigns";
 import { recipientOf, sendBlockers } from "./eligibility";
@@ -118,6 +119,9 @@ export async function suggestSubjectsFor(draftId: string): Promise<{ ok: boolean
 }
 
 export async function saveDraftEdit(draftId: string, subject: string, body: string): Promise<{ ok: boolean; error?: string }> {
+  // The idea-first flow: an edit takes readiness away until the new text is checked (src/lib/ideas/drafts.ts).
+  // An answer to a reply is not written from an idea: its own fixed checks run on the edit, as before.
+  if (isIdeas(await getSettings()) && (await draftInWorkspace(draftId))?.step !== STEP.answer) return (await import("@/lib/ideas/drafts")).saveIdeaEdit(draftId, subject, body);
   const db = await getDb();
   const draft = await draftInWorkspace(draftId);
   if (!draft) return { ok: false, error: "Email not found" };
@@ -149,6 +153,8 @@ export async function saveDraftEdit(draftId: string, subject: string, body: stri
 
 /** Approves an email for sending. Recipient problems cannot be overridden; text checks can. */
 export async function approveDraft(draftId: string, by: "operator" | "autopilot" = "operator"): Promise<{ ok: boolean; error?: string }> {
+  // The idea-first flow: only a person approves, and only an email whose checks passed (no override).
+  if (isIdeas(await getSettings())) return by === "operator" ? (await import("@/lib/ideas/drafts")).approveIdeaDraft(draftId) : { ok: false, error: "Nothing is approved on its own in this flow" };
   const db = await getDb();
   const draft = await draftInWorkspace(draftId);
   if (!draft) return { ok: false, error: "Email not found" };

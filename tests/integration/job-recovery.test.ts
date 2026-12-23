@@ -24,8 +24,13 @@ describe("job contracts", () => {
   });
 
   it("stamps a payload with its version, fills in what has a default, and takes only ids and short instructions", async () => {
-    expect(payloadFor("investigate_business", { businessId: "b-1" })).toEqual({ v: 1, businessId: "b-1", mode: "auto" });
-    expect(payloadFor("generate_outreach", { businessId: "b-1", step: 1 })).toEqual({ v: 1, businessId: "b-1", step: 1, feedback: null });
+    expect(payloadFor("investigate_business", { businessId: "b-1" })).toEqual({ v: 2, businessId: "b-1", mode: "auto", runId: null });
+    expect(payloadFor("generate_outreach", { businessId: "b-1", step: 1 })).toEqual({ v: 2, businessId: "b-1", step: 1, feedback: null, opportunityId: null });
+    // A job stored under the earlier version is still read as what it was: it names no run and no idea.
+    expect(payloadOf("investigate_business", { v: 1, businessId: "b-1", mode: "auto" })).toEqual({ v: 1, businessId: "b-1", mode: "auto" });
+    expect(payloadOf("generate_outreach", { businessId: "b-1", step: 0, feedback: null })).toEqual({ v: 1, businessId: "b-1", step: 0, feedback: null });
+    // The check of an edited email names the exact text by its digest, never the text.
+    expect(() => payloadFor("check_draft", { draftId: "d-1", digest: "the body of the email" })).toThrow(/digest/);
     // Nothing that is not in the contract rides along: no message text, no page, no password.
     expect(() => payloadFor("send_email", { draftId: "d-1", body: "Hello, ..." })).toThrow(InvalidJobPayloadError);
     expect(() => payloadFor("sync_mailbox", { password: "x" })).toThrow(InvalidJobPayloadError);

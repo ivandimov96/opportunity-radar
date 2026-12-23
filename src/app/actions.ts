@@ -49,6 +49,7 @@ import { extraCityRuns, parseSearchForm, rawSearchValues, type RawSearchValues, 
 import { assertBusinessInWorkspace, businessIdsOf, businessInWorkspace, draftInWorkspace, searchInWorkspace, workspaceId } from "@/lib/workspace";
 import { snapshotOffer, moveToCurrentOffer } from "@/lib/offer-versions";
 import { tooOften } from "@/lib/rate-limit";
+import { ideasFlow } from "@/lib/flow";
 
 const str = (fd: FormData, k: string) => (fd.get(k)?.toString() ?? "").trim();
 
@@ -191,6 +192,8 @@ export async function generateDraftAction(fd: FormData) {
   // An answer to a reply is not written from research: it is edited by hand, never rewritten here.
   const step = Number(str(fd, "step") || 0);
   if (!isWrittenStep(step)) return;
+  // The idea-first flow writes only for a chosen idea: said to the person, not thrown at them.
+  if (await ideasFlow()) redirect(withMessage(`/ideas?b=${businessId}`, "error", "Choose an idea for this business first, then ask for its email."));
   await enqueueOutreach(businessId, { step, feedback: str(fd, "feedback") || null });
   revalidatePath(`/businesses/${businessId}`);
   revalidatePath("/outreach");
@@ -922,4 +925,93 @@ export async function sendTestEmailAction(fd?: FormData) {
     redirect(withMessage(settingsHref("mailbox"), "error", `The test email could not be sent: ${(err as Error).message}`));
   }
   redirect(withMessage(settingsHref("mailbox"), "ok", `Test email sent to ${provider.address}.`));
+}
+
+// ------------------------------------------------------------------ the idea-first flow (docs/REDESIGN.md)
+/** The offer and the audience in the person's own words: the one brief the idea-first flow starts from. Free. */
+export async function saveBriefAction(fd: FormData) {
+  await requireOwner();
+  const offer = str(fd, "offer").replace(/\s+/g, " ").slice(0, 600);
+  if (offer.length < 12) redirect(withMessage("/find", "error", "Say in a sentence what you could make or do for a customer."));
+  const kinds = str(fd, "kinds").split(/[,;\n]+/).map((k) => k.trim()).filter(Boolean);
+  await saveSettings({ offer, offerResult: str(fd, "offerResult"), targetKinds: kinds, ...(str(fd, "firstStep") ? { firstStep: str(fd, "firstStep") } : {}), ...(str(fd, "fitSigns") ? { fitSigns: str(fd, "fitSigns") } : {}), ...(str(fd, "voiceSamples") ? { voiceSamples: str(fd, "voiceSamples") } : {}) });
+  revalidatePath("/find");
+  redirect(withMessage("/find", "ok", "Saved. Searches already started keep the offer as it stood when they began."));
+}
+
+/** "Research up to N businesses": one search and a bounded run, confirmed by the person who saw the preview. */
+export async function startSampleAction(fd: FormData) {
+  const actor = await requireOwner();
+  const kind = str(fd, "kind");
+  const back = (extra: string) => `/find?kind=${encodeURIComponent(kind)}&place=${encodeURIComponent(str(fd, "place"))}${extra}`;
+  if (!(await ideasFlow())) redirect("/searches/new");
+  const fast = await tooOften(actor.id, "search");
+  if (fast) redirect(withMessage(back(""), "error", fast));
+  const { resolvePlace, startSample } = await import("@/lib/ideas/sample");
+  const answer = resolvePlace(str(fd, "place"), str(fd, "country") || null, str(fd, "region") || null);
+  // A name that could be several places is asked about; one that is not known is said so. Nothing is widened quietly.
+  if (answer.status !== "one") redirect(back(""));
+  const res = await startSample({ actorUserId: actor.id, kind, place: answer.place, lookFor: str(fd, "lookFor") || null, n: Number(str(fd, "n")) || undefined });
+  if (!res.ok) redirect(withMessage(back(""), "error", res.error));
+  redirect(`/ideas?search=${res.searchId}`);
+}
+
+/** Stops a run: what is being researched finishes, nothing more starts. */
+export async function cancelRunAction(fd: FormData) {
+  await requireOwner();
+  const { cancelRun } = await import("@/lib/ideas/runs");
+  const stopped = await cancelRun(str(fd, "runId"));
+  redirect(withMessage(backTo(fd, "/find"), stopped ? "ok" : "error", stopped ? "Stopped. What was already being researched finishes; nothing more starts." : "That run was already over."));
+}
+
+/** Use an idea, pass on it (with a reason), watch it, or take the decision back. Free, and starts no paid work. */
+export async function reviewIdeaAction(fd: FormData) {
+  await requireOwner();
+  const decision = str(fd, "decision");
+  const back = backTo(fd, "/ideas");
+  if (!["select", "pass", "watch", "undo"].includes(decision)) redirect(back);
+  const { reviewIdea } = await import("@/lib/ideas/drafts");
+  const res = await reviewIdea(str(fd, "opportunityId"), decision as "select" | "pass" | "watch" | "undo", str(fd, "reason") || null);
+  if (!res.ok) redirect(withMessage(back, "error", res.error));
+  revalidatePath("/ideas");
+  const said = decision === "select" ? "Chosen. Nothing is written until you ask for the email." : decision === "pass" ? "Passed. You can take that back." : decision === "watch" ? "Saved to watch. Nothing is researched or written for it on its own." : "Taken back.";
+  redirect(withMessage(back, "ok", said));
+}
+
+/** Has the email for the chosen idea written: one paid call for the writer and one for the check, shown before the click. */
+export async function writeIdeaEmailAction(fd: FormData) {
+  await requireOwner();
+  const back = backTo(fd, "/ideas");
+  const { writeForIdea } = await import("@/lib/ideas/drafts");
+  const res = await writeForIdea(str(fd, "opportunityId"), { step: str(fd, "step") === "1" ? 1 : 0, feedback: str(fd, "feedback") || null });
+  if (!res.ok) redirect(withMessage(back, "error", res.error));
+  revalidatePath("/ideas");
+  redirect(withMessage(back, "ok", "The email is being written and checked. It appears here when it is done."));
+}
+
+/** "Check changes": freezes the text as it is and has it checked again. One paid call, shown before the click. */
+export async function checkDraftAction(fd: FormData) {
+  await requireOwner();
+  const draftId = str(fd, "draftId");
+  await assertDraftInWorkspace(draftId);
+  const { requestCheck } = await import("@/lib/ideas/drafts");
+  const res = await requestCheck(draftId);
+  revalidatePath(`/outreach/${draftId}`);
+  redirect(withMessage(`/outreach/${draftId}`, res.ok ? "ok" : "error", res.ok ? "Checking your changes. The result appears here." : (res.error ?? "Could not start the check.")));
+}
+
+/** Research one saved business under a run of one: a person picked it and saw what it can cost. */
+export async function researchOneAction(fd: FormData) {
+  const actor = await requireOwner();
+  const id = str(fd, "businessId");
+  const back = backTo(fd, `/ideas?b=${id}`);
+  await assertBusinessInWorkspace(id);
+  const { authorizeRun, cancelRun } = await import("@/lib/ideas/runs");
+  const run = await authorizeRun({ actorUserId: actor.id, kind: "single", maxResearch: 1 });
+  const full = await tryInvestigation(id, str(fd, "mode") === "recrawl" ? "recrawl" : "auto", { runId: run.id });
+  if (full) {
+    await cancelRun(run.id);
+    redirect(withMessage(back, "error", full));
+  }
+  redirect(withMessage(back, "ok", "Researching this business now."));
 }
