@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { quoteAppearsIn, validateInvestigation } from "@/lib/ai/investigate";
+import { quoteAppearsIn, validateInvestigation, withoutAbsence } from "@/lib/ai/investigate";
 import type { DetectedFact } from "@/lib/research/detect";
 
 const pages = [
@@ -38,6 +38,47 @@ describe("quoteAppearsIn", () => {
     expect(quoteAppearsIn("call us TODAY to schedule", pages[0].text)).toBe(false);
     expect(quoteAppearsIn("short", pages[0].text)).toBe(false);
     expect(quoteAppearsIn("We use Tekmetric for scheduling", pages[0].text)).toBe(false);
+  });
+});
+
+describe("an observation that says something is missing", () => {
+  const QUOTE = "Call us today to schedule your appointment.";
+  it("keeps the part its quote supports and drops the lack", () => {
+    // The two wordings the small model used in the live run of 2026-12-22.
+    expect(withoutAbsence("The homepage asks visitors to call the office to book an appointment rather than offering a booking step on the site.", QUOTE)).toBe("The homepage asks visitors to call the office to book an appointment.");
+    expect(withoutAbsence("The services page sends visitors who want to schedule to a contact step, with no visible scheduling option.", QUOTE)).toBe("The services page sends visitors who want to schedule to a contact step.");
+    expect(withoutAbsence("Customers are asked to call to book and the site does not offer online booking.", QUOTE)).toBe("Customers are asked to call to book.");
+  });
+
+  it("drops the observation when the lack is all it says", () => {
+    expect(withoutAbsence("No online booking is offered.", QUOTE)).toBeNull();
+    expect(withoutAbsence("The site lacks a booking tool.", QUOTE)).toBeNull();
+    expect(withoutAbsence("Online booking is not mentioned anywhere.", QUOTE)).toBeNull();
+  });
+
+  it("leaves alone what is observed, and what the business itself says it does not do", () => {
+    expect(withoutAbsence("Customers are asked to call to book an appointment.", QUOTE)).toBe("Customers are asked to call to book an appointment.");
+    expect(withoutAbsence("The practice does not accept walk-in patients.", "We do not accept walk-ins; please call first.")).toBe("The practice does not accept walk-in patients.");
+    expect(withoutAbsence("Free estimates are offered on brake work with no charge for the visit.", "Free estimates, no charge for the visit")).toBe("Free estimates are offered on brake work with no charge for the visit.");
+  });
+
+  it("is applied when research is validated", () => {
+    const out = validateInvestigation(
+      {
+        facts: [],
+        observations: [
+          { ref: "o1", kind: "limitation", statement: "Visitors are asked to call to schedule an appointment, with no visible online booking.", evidence_quote: "Call us today to schedule your appointment.", source_url: "https://shop.example" },
+          { ref: "o2", kind: "limitation", statement: "No online booking is offered.", evidence_quote: "Call us today to schedule your appointment.", source_url: "https://shop.example" },
+        ],
+        opportunities: [],
+        verdict: "no_opportunity",
+        verdict_reason: "x",
+      } as never,
+      pages,
+      [],
+    );
+    expect(out.observations.map((o) => o.statement)).toEqual(["Visitors are asked to call to schedule an appointment."]);
+    expect(out.rejected).toEqual([{ key: "observation o2", reason: "states that something is missing, which a page cannot show" }]);
   });
 });
 

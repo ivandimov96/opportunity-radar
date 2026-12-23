@@ -1,14 +1,13 @@
 "use client";
 /**
- * A head start on "what do you sell?", in three ticks instead of an empty box:
- *   1. what kind of business you are,
- *   2. what you actually do (the services of that trade, a few ticked to begin with),
- *   3. what your customers value most.
- * The two descriptions below are written from those ticks, so they say what THIS seller does and not what
- * the trade does in general. They stay ordinary text boxes: the person can change any word.
+ * A head start on "what do you sell?": one list to choose the kind of business from. Choosing writes a first
+ * draft into the two text boxes below, which stay ordinary text boxes: the person changes any word there.
+ * Folded away, for whoever wants it: ticks for what the draft mentions (the services of that trade and what
+ * customers value), so it says what THIS seller does and not what the trade does in general.
  *
- * What they typed themselves is never overwritten: a box follows the ticks only while it still holds the
- * text the ticks wrote (or nothing). Once edited by hand, a button offers to write it from the ticks again.
+ * Choosing another kind of business always writes a new draft into both boxes. Changing the ticks does not
+ * overwrite what was typed by hand: a box follows the ticks only while it still holds the text they wrote
+ * (or nothing); once edited by hand, a button offers to write it from the ticks again.
  *
  * The kind chosen travels with the form (`profession`), so the next step can start with the kinds of
  * business that seller usually writes to.
@@ -77,18 +76,30 @@ export function ProfessionPicker() {
     setByHand((cur) => ({ ...cur, [name]: false }));
   };
 
+  /**
+   * Set when another kind of business was just chosen: that is the person asking for a new draft, so both
+   * boxes are rewritten whatever they hold, also words typed by hand. A change of the ticks alone still
+   * leaves hand-written text as it is.
+   */
+  const fresh = useRef(false);
+
   // The boxes are rewritten whenever the ticks change, and only then: `put` is new on every draw and is not watched.
   useEffect(() => {
-    if (picked) put("offer", offerText(picked, services));
+    if (picked) put("offer", offerText(picked, services), fresh.current);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [picked, services]);
   useEffect(() => {
-    if (picked) put("offerResult", resultText(benefits));
+    if (picked) put("offerResult", resultText(benefits), fresh.current);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [picked, benefits]);
+  // After both boxes were written for the new choice.
+  useEffect(() => {
+    fresh.current = false;
+  }, [picked, services, benefits]);
 
   const pick = (p: Profession | null) => {
     setOther(!p);
+    fresh.current = Boolean(p);
     setPicked(p);
     setServices(p ? p.services.slice(0, START_SERVICES) : []);
     setBenefits(p ? p.benefits.slice(0, START_BENEFITS) : []);
@@ -104,45 +115,58 @@ export function ProfessionPicker() {
   };
 
   return (
-    <div className="space-y-5">
-      <fieldset>
-        <legend className="text-sm font-medium text-ink mb-2">What kind of business are you?</legend>
-        <div className="flex flex-wrap gap-1.5">
-          {PROFESSIONS.map((p) => {
-            const on = picked?.key === p.key;
-            return (
-              <button key={p.key} type="button" className={`chip ${on ? "chip-active" : ""}`} aria-pressed={on} onClick={() => pick(p)}>
-                {on && <Icon name="check" className="w-3 h-3" />} {p.label}
-              </button>
-            );
-          })}
-          <button type="button" className={`chip ${other ? "chip-active" : ""}`} aria-pressed={other} onClick={() => pick(null)}>
-            Something else
-          </button>
-        </div>
-        {!picked && <p className="text-xs text-ink-muted mt-2">{other ? "Describe it in your own words below." : "Pick one and the description below is written from a few ticks. Or write it yourself."}</p>}
-      </fieldset>
+    <div className="space-y-3">
+      <div>
+        <label htmlFor="professionChoice" className="block text-sm font-medium text-ink mb-1.5">
+          What kind of business are you?
+        </label>
+        {/* One list to choose from, not a wall of buttons: the same on a phone and on a desk. */}
+        <select
+          id="professionChoice"
+          className="select"
+          value={picked?.key ?? (other ? "other" : "")}
+          onChange={(e) => {
+            const v = e.target.value;
+            if (v === "") return;
+            pick(v === "other" ? null : (PROFESSIONS.find((p) => p.key === v) ?? null));
+          }}
+        >
+          <option value="" disabled>
+            Choose the closest one
+          </option>
+          {PROFESSIONS.map((p) => (
+            <option key={p.key} value={p.key}>
+              {p.label}
+            </option>
+          ))}
+          <option value="other">Something else</option>
+        </select>
+        <p className="text-xs text-ink-muted mt-1.5">{picked ? "A first draft is written below. Change any word. Choosing another kind writes a new draft." : other ? "Describe it in your own words below." : "Choosing one writes a first draft of the two answers below. You can also just type them."}</p>
+      </div>
 
       {picked && (
-        <div className="rounded-xl border border-line bg-surface-2/60 p-4 space-y-5">
-          <Ticks label="What do you do?" hint={`Tick what applies, up to ${MAX_SERVICES}. Your description is written from it.`} all={picked.services} chosen={services} max={MAX_SERVICES} onChange={setServices} />
-          <Ticks label="What do your customers value most?" hint={`Up to ${MAX_BENEFITS}.`} all={picked.benefits} chosen={benefits} max={MAX_BENEFITS} onChange={setBenefits} />
-          {(byHand.offer || byHand.offerResult) && (
-            <p className="text-xs text-ink-muted">
-              You changed the text below yourself, so the ticks no longer rewrite it.{" "}
-              <button
-                type="button"
-                className="font-semibold text-accent-text underline"
-                onClick={() => {
-                  put("offer", offerText(picked, services), true);
-                  put("offerResult", resultText(benefits), true);
-                }}
-              >
-                Write it from my ticks again
-              </button>
-            </p>
-          )}
-        </div>
+        <details className="rounded-xl border border-line bg-surface-2/60 px-4 py-3" data-offer-ticks>
+          <summary className="disclosure text-sm font-medium">Choose what the draft mentions</summary>
+          <div className="space-y-5 mt-3">
+            <Ticks label="What do you do?" hint={`Tick what applies, up to ${MAX_SERVICES}.`} all={picked.services} chosen={services} max={MAX_SERVICES} onChange={setServices} />
+            <Ticks label="What do your customers value most?" hint={`Up to ${MAX_BENEFITS}.`} all={picked.benefits} chosen={benefits} max={MAX_BENEFITS} onChange={setBenefits} />
+            {(byHand.offer || byHand.offerResult) && (
+              <p className="text-xs text-ink-muted">
+                You changed the text below yourself, so the ticks no longer rewrite it.{" "}
+                <button
+                  type="button"
+                  className="font-semibold text-accent-text underline"
+                  onClick={() => {
+                    put("offer", offerText(picked, services), true);
+                    put("offerResult", resultText(benefits), true);
+                  }}
+                >
+                  Write it from my ticks again
+                </button>
+              </p>
+            )}
+          </div>
+        </details>
       )}
       <input type="hidden" name="profession" value={picked?.key ?? ""} />
     </div>

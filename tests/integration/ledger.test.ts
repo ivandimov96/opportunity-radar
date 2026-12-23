@@ -101,7 +101,7 @@ describe("the cost ledger", () => {
     expect(await seenBy(A)).toEqual(["a"]);
     expect(await seenBy(B)).toEqual(["b"]);
     expect((await budgetState("ai", PERIOD)).counted).toBe(60);
-    expect(() => reserve(ask("bad", 1.5, 100))).rejects.toThrow(/whole number/);
+    await expect(() => reserve(ask("bad", 1.5, 100))).rejects.toThrow(/whole number/);
   });
 
   it("tells a refusal, which charged nothing, from an outcome nobody knows", () => {

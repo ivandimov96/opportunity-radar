@@ -129,6 +129,26 @@ export async function investigateWithModel(business: { id: string; name: string;
   return { ...validateInvestigation(result.data, pages, detected), model: result.model, costUsd: result.usage.costUsd };
 }
 
+/** A statement that something is not there: "no visible booking option", "rather than offering …", "does not offer …", "without an online form". */
+const ABSENCE_IN_STATEMENT = /\b(?:with |and |but )?(?:no (?:visible|online|obvious|apparent|clear|sign of|mention of|way to|option|other)\b|rather than (?:offering|providing|using|having|showing|listing)\b|instead of (?:offering|providing|using|having)\b|(?:does not|doesn[’']t|do not|don[’']t|did not|didn[’']t) (?:offer|have|provide|show|list|mention|use|accept|appear|seem|include)\b|lacks?\b|(?:is|are) missing\b|without (?:a|an|any) \b|not (?:mentioned|listed|shown|offered|available|found|visible|stated)\b)/i;
+/** The page itself says so ("We do not take walk-ins"): then it is the business's own statement, and it stands. */
+const NEGATION_IN_QUOTE = /\b(?:no|not|never|without|none|cannot)\b|n[’']t\b/i;
+
+/**
+ * An observation's statement without what it says is missing. Null when nothing else is left.
+ * Exported for tests.
+ */
+export function withoutAbsence(statement: string, quote: string): string | null {
+  const m = ABSENCE_IN_STATEMENT.exec(statement);
+  if (!m || NEGATION_IN_QUOTE.test(quote)) return statement;
+  // What comes before the lack, when it is a statement of its own.
+  let kept = statement.slice(0, m.index);
+  // "…, and the site does not offer X": the lack has a subject of its own in front of it, which goes with it.
+  if (/^(?:does|do|did|lacks?|is|are|not)\b/i.test(m[0].trim())) kept = kept.replace(/(?:[,;]|\s+(?:and|but|while))\s+(?:\S+\s*){1,4}$/i, "");
+  kept = kept.replace(/[\s,;:]+$/, "").replace(/\s+(?:and|but|with|while)$/i, "");
+  return kept.split(/\s+/).length >= 5 ? `${kept.replace(/[.]+$/, "")}.` : null;
+}
+
 export const MAX_OBSERVATIONS = 10;
 export const MAX_SECONDARY = 2;
 export const MIN_VERIFIED_FOR_ALTERNATIVE = 2;
@@ -198,10 +218,16 @@ export function validateInvestigation(data: Investigation, pages: PageForModel[]
       rejected.push({ key: label, reason: "evidence quote not found verbatim in the cited page" });
       continue;
     }
-    if (!o.statement.trim()) continue;
+    // What a site does not show is not something that was observed (the rule that holds everywhere). An
+    // observation worded as a lack keeps only the part its quote supports, or is dropped when the lack is all it says.
+    const statement = withoutAbsence(o.statement.trim(), at.quote);
+    if (!statement) {
+      rejected.push({ key: label, reason: "states that something is missing, which a page cannot show" });
+      continue;
+    }
     if (observations.length >= MAX_OBSERVATIONS) break;
     refs.add(ref);
-    observations.push({ ref, kind: o.kind, statement: o.statement.trim().slice(0, 300), evidenceQuote: at.quote, sourceUrl: page.url, quoteStart: at.start, quoteEnd: at.end });
+    observations.push({ ref, kind: o.kind, statement: statement.slice(0, 300), evidenceQuote: at.quote, sourceUrl: page.url, quoteStart: at.start, quoteEnd: at.end });
   }
 
   const known = new Set<string>([...facts.keys(), ...refs]);

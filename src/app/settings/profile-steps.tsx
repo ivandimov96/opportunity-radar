@@ -73,6 +73,53 @@ export function FitFields({ s, withExamples = false }: { s: AppSettings; withExa
   );
 }
 
+/**
+ * How a first email ends, and what kind of thing is sold. Both have an answer already (the kind of business
+ * picked above sets the first; the second may stay unsaid), so a new account is not made to decide them.
+ */
+function OfferOptions({ s, folded }: { s: AppSettings; folded: boolean }) {
+  const fields = (
+    <div className="grid sm:grid-cols-2 gap-x-5 gap-y-5">
+      {/* What every first email ends with: one small thing the seller can keep, answerable with a word. */}
+      <div>
+        <label htmlFor="firstStep" className="block text-sm font-medium text-ink mb-1.5">
+          What should your first email offer?
+        </label>
+        <select id="firstStep" name="firstStep" className="select" defaultValue={sellerOf(s).firstStep}>
+          {FIRST_STEP_KEYS.map((k) => (
+            <option key={k} value={k}>
+              {FIRST_STEPS[k].label}
+            </option>
+          ))}
+        </select>
+        <p className="text-xs text-ink-muted mt-1.5 leading-relaxed">Every first email ends with one easy question: may I send you this?</p>
+      </div>
+      {/* How an email speaks of it: someone who does a job, supplies a product, builds software or advises. */}
+      <div>
+        <label htmlFor="offerKind" className="block text-sm font-medium text-ink mb-1.5">
+          What kind of thing is it?
+        </label>
+        <select id="offerKind" name="offerKind" className="select" defaultValue={s.offerKind}>
+          <option value="">Not said</option>
+          {OFFER_KINDS.map((k) => (
+            <option key={k} value={k}>
+              {OFFER_KIND_LABEL[k]}
+            </option>
+          ))}
+        </select>
+        <p className="text-xs text-ink-muted mt-1.5 leading-relaxed">A service, a product, software or advice: it changes how an email speaks of it.</p>
+      </div>
+    </div>
+  );
+  if (!folded) return fields;
+  return (
+    <details>
+      <summary className="disclosure text-sm font-medium">How your first email ends (optional)</summary>
+      <div className="mt-3">{fields}</div>
+    </details>
+  );
+}
+
 /** `firstRun`: the first-run setup, which asks only for what is needed and leaves the rest folded away. */
 export function ProfileStepFields({ step, s, countries, firstRun = false }: { step: ProfileStep; s: AppSettings; countries: { code: string; name: string }[]; firstRun?: boolean }) {
   return (
@@ -123,39 +170,15 @@ export function ProfileStepFields({ step, s, countries, firstRun = false }: { st
 
     {step === "offer" && (
       <div className="space-y-5 px-6 py-5">
-        {/* A head start for someone who has not described what they sell yet. */}
+        {/* A head start for someone who has not described what they sell yet: one list to choose from, which
+            writes a first draft into the two boxes below. */}
         {!saysEnough(s.offer) && <ProfessionPicker />}
-        <FormField wide rows={3} label="What do you offer?" name="offer" {...fieldLimits("offer")} value={s.offer} needed={!saysEnough(s.offer)} required placeholder="I build custom software tools and automations that take repetitive work off people's hands." />
-        <FormField wide rows={2} label="What does your customer get out of it?" name="offerResult" {...fieldLimits("offerResult")} value={s.offerResult} needed={!saysEnough(s.offerResult)} required placeholder="Fewer missed calls, and bookings that no longer need a phone call." />
-        {/* What every first email ends with: one small thing the seller can keep, answerable with a word. */}
-        <div>
-          <label htmlFor="firstStep" className="block text-sm font-medium text-ink mb-1.5">
-            What should your first email offer?
-          </label>
-          <select id="firstStep" name="firstStep" className="select" defaultValue={sellerOf(s).firstStep}>
-            {FIRST_STEP_KEYS.map((k) => (
-              <option key={k} value={k}>
-                {FIRST_STEPS[k].label}
-              </option>
-            ))}
-          </select>
-          <p className="text-xs text-ink-muted mt-1.5 leading-relaxed">Every first email ends with one easy question: may I send you this? Pick what you can deliver when they say yes.</p>
+        <div className="space-y-5">
+          <FormField wide rows={3} label="What do you offer?" name="offer" {...fieldLimits("offer")} value={s.offer} needed={!saysEnough(s.offer)} required placeholder="I build custom software tools and automations that take repetitive work off people's hands." />
+          <FormField wide rows={2} label="What does your customer get out of it?" name="offerResult" {...fieldLimits("offerResult")} value={s.offerResult} needed={!saysEnough(s.offerResult)} required placeholder="Fewer missed calls, and bookings that no longer need a phone call." />
         </div>
-        {/* How an email speaks of it: someone who does a job, supplies a product, builds software or advises. */}
-        <div>
-          <label htmlFor="offerKind" className="block text-sm font-medium text-ink mb-1.5">
-            What kind of thing is it?
-          </label>
-          <select id="offerKind" name="offerKind" className="select" defaultValue={s.offerKind}>
-            <option value="">Not said</option>
-            {OFFER_KINDS.map((k) => (
-              <option key={k} value={k}>
-                {OFFER_KIND_LABEL[k]}
-              </option>
-            ))}
-          </select>
-          <p className="text-xs text-ink-muted mt-1.5 leading-relaxed">An email about a service says what you would do for them; one about a product says what it is and what it is for.</p>
-        </div>
+        {/* Two choices with sensible answers already in place. In the first-run setup they are folded away; in Settings they are in view. */}
+        <OfferOptions s={s} folded={firstRun} />
         {/* More than one thing to sell: a name for this one, and the others. Not asked in the first-run setup. */}
         {!firstRun && (
           <>

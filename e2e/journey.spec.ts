@@ -775,8 +775,30 @@ test.describe("accounts", () => {
     await expect(page.getByRole("heading", { name: "What do you sell?" })).toBeVisible();
     await expect(page.getByText("Welcome, New.")).toBeVisible();
     await expect(page.getByText("Step 1 of 6")).toBeVisible();
+    // One list to choose the kind of business from (no wall of buttons); choosing writes a first draft into the two boxes.
+    await expect(page.locator("textarea[name=offer]")).toHaveValue("");
+    await page.getByLabel("What kind of business are you?").selectOption({ index: 1 });
+    await expect(page.locator("textarea[name=offer]")).not.toHaveValue("");
+    await expect(page.locator("textarea[name=offerResult]")).not.toHaveValue("");
+    // Choosing another kind writes a new draft, also over words typed by hand.
+    const firstDraft = await page.locator("textarea[name=offer]").inputValue();
+    await page.locator("textarea[name=offer]").fill("Something I typed myself about what I do.");
+    await page.getByLabel("What kind of business are you?").selectOption({ index: 2 });
+    await expect(page.locator("textarea[name=offer]")).not.toHaveValue("Something I typed myself about what I do.");
+    await expect(page.locator("textarea[name=offer]")).not.toHaveValue(firstDraft);
+    await expect(page.locator("textarea[name=offer]")).not.toHaveValue("");
+    // What the draft mentions can be chosen, for whoever wants to: folded away until asked for.
+    await expect(page.getByText("What do your customers value most?")).toBeHidden();
+    await page.getByText("Choose what the draft mentions").click();
+    await expect(page.getByText("What do your customers value most?")).toBeVisible();
+    // None of the kinds fits: "Something else", and the description is typed. What the draft wrote is taken out again.
+    await page.getByLabel("What kind of business are you?").selectOption("other");
+    await expect(page.locator("textarea[name=offer]")).toHaveValue("");
     await page.locator("textarea[name=offer]").fill("I build booking tools for local service companies.");
     await page.locator("textarea[name=offerResult]").fill("Fewer missed calls and fewer no-shows.");
+    // The two smaller choices are folded away, with answers already in place.
+    await expect(page.getByLabel("What kind of thing is it?")).toBeHidden();
+    await page.getByText("How your first email ends (optional)").click();
     await page.getByLabel("What kind of thing is it?").selectOption("software");
     await page.getByRole("button", { name: "Continue" }).click();
     await expect(page.getByRole("heading", { name: "Who do you sell to?" })).toBeVisible();

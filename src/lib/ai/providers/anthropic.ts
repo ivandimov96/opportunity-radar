@@ -18,7 +18,10 @@ export function _setAnthropicClient(c: Anthropic | null) {
 export const anthropicProvider: ModelProvider = {
   key: "anthropic",
   label: "Anthropic Claude",
-  defaults: { investigate: "claude-opus-5-5", outreach: "claude-opus-5-5" },
+  // Research is finding and quoting what a site says, and every quote is checked against the page in code: the
+  // small model does it for about a thirtieth of the price (measured on 2026-12-22: $0.004 against $0.14 a
+  // business). Writing and checking an email is where judgment shows: the strong model.
+  defaults: { investigate: "claude-haiku-5-5", outreach: "claude-opus-5-5" },
   isConfigured: () => Boolean(getConfig().ANTHROPIC_API_KEY?.trim()),
   async call<S extends z.ZodType>(call: ProviderCall<S>): Promise<ProviderResponse> {
     const response = await sdk().messages.parse({

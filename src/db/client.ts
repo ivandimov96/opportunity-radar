@@ -158,6 +158,8 @@ export async function batch(build: (db: Tx) => readonly PromiseLike<unknown>[]):
 /** Applies every pending migration with the owner's address. Never called by a web request. */
 export async function migrateDatabase(ownerUrl: string): Promise<void> {
   const pool = new pg.Pool({ connectionString: ownerUrl, max: 1 });
+  // An idle connection that is cut off must not take the process down.
+  pool.on("error", (err) => console.warn("[db] the migration's connection was lost:", err.message));
   try {
     await migrate(drizzle(pool, { schema }), { migrationsFolder: MIGRATIONS });
   } finally {

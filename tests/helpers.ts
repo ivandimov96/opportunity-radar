@@ -57,7 +57,12 @@ let ownerPool: pg.Pool | null = null;
  */
 export function ownerDb() {
   if (!current) throw new Error("ownerDb: no test database is open (call useTempDb first)");
-  ownerPool ??= new pg.Pool({ connectionString: admin(current), max: 2 });
+  if (!ownerPool) {
+    ownerPool = new pg.Pool({ connectionString: admin(current), max: 2 });
+    // The test's database is dropped with its connections still open: an idle one then reports that it was cut
+    // off. That is expected here, and without a listener the report would count as an error of the whole run.
+    ownerPool.on("error", () => {});
+  }
   return drizzle(ownerPool, { schema });
 }
 

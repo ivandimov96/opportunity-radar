@@ -608,10 +608,10 @@ function SearchFields({ profile, playbooks, source, countries, initialRegions, c
               <input type="hidden" name="maxResults" value={maxResults} />
             </Field>
             <div className="mt-5 pt-5 border-t border-line">
+              {/* Businesses already in the workspace are always left out: that is not a choice anyone needs to make. */}
               <div className="label">Leave out</div>
               <div className="grid md:grid-cols-2 gap-3">
                 <Toggle name="excludeChains" label="Chains and franchises" defaultChecked={v.excludeChains} />
-                <Toggle name="skipKnown" label="Businesses you already have" defaultChecked={v.skipKnown} />
                 <Toggle name="requireWebsite" label="Businesses without a website" defaultChecked={v.requireWebsite} />
                 <Toggle name="requirePhone" label="Businesses without a phone number" defaultChecked={v.requirePhone} />
               </div>
@@ -748,24 +748,10 @@ function SearchFields({ profile, playbooks, source, countries, initialRegions, c
                 <SummaryRow icon="bolt" label="Then" value={after === "list" ? "Show me the list" : after === "save" ? "Save them" : `Save and research${researchLimit && Number(researchLimit) < Number(maxResults) ? ` the best ${researchLimit}` : " all"}`} />
               </dl>
 
-              {plan ? (
-                // A customer's account: what this search takes from their plan this month. What the search costs the product to run is not theirs to see.
-                <>
-                  <h3 className="text-sm font-semibold mt-5 pt-4 border-t border-line">From your {plan.label} plan</h3>
-                  <dl className="text-sm mt-1 divide-y divide-line" aria-label="From your plan">
-                    <CostRow label={cities > 1 ? `Searches, ${cities}` : "Search"} value={`${cities} of ${plan.searchesLeft} left`} note={`${plan.searchLimit} a month`} bad={cities > plan.searchesLeft} />
-                    {research ? (
-                      <CostRow label="Researched businesses" value={`up to ${Math.min(est.researched, plan.researchLeft)} of ${plan.researchLeft} left`} note={`${plan.researchLimit} a month`} bad={plan.researchLeft < 1} />
-                    ) : (
-                      <CostRow label="Research" value="not started" note={`${plan.researchLeft} of ${plan.researchLimit} left this month`} />
-                    )}
-                  </dl>
-                  {cities > plan.searchesLeft && <p className="text-xs text-bad mt-2">{plan.searchesLeft < 1 ? "Your searches for this month are used. The count starts again next month." : "More cities than you have searches left this month."}</p>}
-                  {research && plan.researchLeft >= 1 && est.researched > plan.researchLeft && <p className="text-xs text-ink-muted mt-2">The best {plan.researchLeft} are researched now; the others are saved and wait.</p>}
-                  {research && plan.researchLeft < 1 && <p className="text-xs text-bad mt-2">Your researched businesses for this month are used: what is found is saved and waits.</p>}
-                  <p className="text-xs text-ink-muted mt-3">Writing, reviewing and sending emails is not counted.</p>
-                </>
-              ) : (
+              {plan ? null : (
+                // The product's own workspace sees what a search costs to run. A customer's account sees neither that
+                // nor a plan box: plans and prices are not shown until they are decided (the limits themselves still
+                // hold, and a search that goes over one says so when it is started).
                 <>
               <h3 className="text-sm font-semibold mt-5 pt-4 border-t border-line">Expected cost</h3>
               {!what && <p className="text-sm text-ink-muted mt-1.5" aria-label="Expected cost">Shown once you choose a kind of business.</p>}

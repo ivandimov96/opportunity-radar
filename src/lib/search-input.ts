@@ -17,7 +17,8 @@ export const DEFAULT_FILTERS: SearchFilters = {
   radiusKm: 15,
   requirePhone: false,
   excludeChains: true,
-  skipKnown: false,
+  // A search never brings back a business the workspace already has: not offered as a choice on the form.
+  skipKnown: true,
   minLeadScore: 50,
   autoInvestigateLimit: 25,
   customCategory: null,
@@ -101,7 +102,7 @@ export function rawSearchValues(fd: FormData) {
     requireWebsite: bool(fd, "requireWebsite", false),
     requirePhone: bool(fd, "requirePhone", DEFAULT_FILTERS.requirePhone),
     excludeChains: bool(fd, "excludeChains", DEFAULT_FILTERS.excludeChains),
-    skipKnown: bool(fd, "skipKnown", DEFAULT_FILTERS.skipKnown),
+    skipKnown: true,
     autoInvestigate: bool(fd, "autoInvestigate", true),
     autoSave: bool(fd, "autoSave", true),
     minLeadScore: str(fd, "minLeadScore") || String(DEFAULT_FILTERS.minLeadScore),
@@ -163,7 +164,6 @@ export function describeFilters(search: { filters?: SearchFilters | null; requir
   if (search.requireWebsite) out.push("website required");
   if (f.requirePhone) out.push("phone required");
   if (f.excludeChains) out.push("chains excluded");
-  if (f.skipKnown) out.push("known businesses skipped");
   if (f.customCategory) out.push(`category "${f.customCategory}"`);
   if (f.minReviews) out.push(`at least ${f.minReviews} reviews`);
   if (f.minRating) out.push(`rated ${f.minRating} or more`);

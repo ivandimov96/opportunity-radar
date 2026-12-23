@@ -93,7 +93,7 @@ describe("outreach engine", () => {
     await enqueueOutreach(id);
     expect(await drainQueue(["generate_outreach"])).toBe(1);
     const [d] = await draftOf(id);
-    expect(d).toMatchObject({ status: "ready", step: 0, toEmail: "office@northside.example", subject: "Booking your in-home estimates", model: "writer-model", promptVersion: "outreach-15" });
+    expect(d).toMatchObject({ status: "ready", step: 0, toEmail: "office@northside.example", subject: "Booking your in-home estimates", model: "writer-model", promptVersion: "outreach-16" });
     expect(d.costUsd).toBeCloseTo(0.025);
     expect(d.validation).toMatchObject({ passed: true, checkedBy: "check-model" });
     expect(d.validation?.issues).toEqual([{ severity: "warn", code: "tone", message: "Tone: slightly formal" }]);
@@ -101,7 +101,7 @@ describe("outreach engine", () => {
     // The claim is stored with its place in the body and the evidence row behind the research it cites.
     expect(d.claims).toEqual([{ text: CLAIMS[0].text, factKeys: ["o1"], start: BODY.indexOf(CLAIMS[0].text), end: BODY.indexOf(CLAIMS[0].text) + CLAIMS[0].text.length, evidenceIds: [expect.any(String)] }]);
     expect(d.body.slice(d.claims[0].start, d.claims[0].end)).toBe(CLAIMS[0].text);
-    expect(d.validation?.versions).toEqual({ prompt: "outreach-15", checkPrompt: "check-4", schema: "email-2", validator: "checks-8" });
+    expect(d.validation?.versions).toEqual({ prompt: "outreach-16", checkPrompt: "check-4", schema: "email-2", validator: "checks-8" });
     expect(d.validation?.checkMs).toBeGreaterThanOrEqual(0);
     const camp = await db.select().from(campaigns);
     expect(camp).toHaveLength(1);

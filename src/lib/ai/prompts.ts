@@ -110,7 +110,7 @@ ${UNTRUSTED_NOTICE}`;
 }
 
 /** Bumped whenever the email prompts or their output contract change; stored with each email. */
-export const OUTREACH_PROMPT_VERSION = "outreach-15";
+export const OUTREACH_PROMPT_VERSION = "outreach-16";
 
 const EVIDENCE_RULES = `Hard rules:
 - Every statement about the recipient must come from the evidence pack. List each such statement in claims with the refs that support it. If you cannot support it, do not write it.
@@ -175,7 +175,7 @@ THE EMAIL HAS FOUR PARTS, IN THIS ORDER, AND NOTHING ELSE. Short wins: the reade
 4. THE ASK: exactly ONE question (15 words at most), the only question in the email and its last sentence: the ask given in the message under "What to ask for". It asks for interest, never for time: say it in your own friendly words, and ask for nothing else. Do not propose a call or a meeting unless that is the ask given, do not name a day or a time, do not ask how they handle things today, and add nothing after the question, not even a line wishing them well.
 
 LIMITS, EACH OF THEM CHECKED:
-- 45 to 75 words in the body, in two to four short paragraphs. Every sentence has to earn its place: when a detail is not needed to understand the offer, leave it out.
+- 45 to 75 words in the body, in two to four short paragraphs. Aim for 50 to 65: an email of 76 words is thrown away whole, so leave room. Count the words before you answer, the greeting included. Every sentence has to earn its place: when a detail is not needed to understand the offer, leave it out.
 - No sentence longer than 22 words. Words a twelve-year-old knows. Contractions are fine.
 - At most two sentences begin with "I", "We", "My" or "Our". The rest are about them.
 - One idea only. Do not mention a second idea or anything else the sender could do.
