@@ -42,6 +42,7 @@ export default async function NewSearchPage({ searchParams }: { searchParams: Pr
     region: sp.region ?? homeTown?.region ?? "",
     city: sp.city ?? homeTown?.name ?? "",
     areaMode: DEFAULT_FILTERS.areaMode,
+    scope: "nearby",
     centerLat: "",
     centerLon: "",
     radiusKm: String(DEFAULT_FILTERS.radiusKm),
@@ -78,7 +79,6 @@ export default async function NewSearchPage({ searchParams }: { searchParams: Pr
         past={past}
         sizes={sizes}
         canResearch={cfg.firecrawl.enabled}
-        signs={settings.fitSigns.split(/(?<=[.!?])\s+|\n+/).map((x) => x.trim().replace(/[.]$/, "")).filter((x) => x.length >= 3).slice(0, 6)}
         offers={offers}
         problem={usable.length ? null : (active.find((p) => !p.available)?.reason ?? "No source of business listings is available.")}
       />

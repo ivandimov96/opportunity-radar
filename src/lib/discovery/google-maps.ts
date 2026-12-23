@@ -228,6 +228,19 @@ const FILL_TOWNS = 4;
 const FILL_TOWNS_KM = 40;
 const FILL_TOWN_MIN_POPULATION = 20_000;
 
+/** Over a whole region: the pages read in each city, and how many of its cities are looked at. */
+const REGION_PAGES_PER_CITY = 2;
+const REGION_CITIES = 12;
+
+/** The other cities of a region (or of the whole country when none is named), largest first. */
+export function citiesOfRegion(country: string, region: string | null, startCity: string): { name: string; region: string | null }[] {
+  return loadPlaces()
+    .filter((p) => p.country === country.toUpperCase() && (!region || (p.region ?? "").toUpperCase() === region.toUpperCase()) && p.name.toLowerCase() !== startCity.trim().toLowerCase())
+    .sort((a, b) => b.population - a.population)
+    .slice(0, REGION_CITIES)
+    .map((p) => ({ name: p.name, region: p.region ?? null }));
+}
+
 /** The towns around a city, nearest first. */
 export function townsAround(country: string, region: string | null, city: string): { name: string; region: string | null }[] {
   const centre = findPlace(country, region, city) ?? findPlace(country, null, city);
@@ -269,12 +282,15 @@ export const googleMapsProvider: DiscoveryProvider = {
     // until enough pass its filters, but never beyond three times the pages that number needs.
     const fill = opts?.enough ?? null;
     const needed = pagesForResults(q.maxResults, Number.MAX_SAFE_INTEGER, PAGE_SIZE);
-    const perQuery = fill ? cfg.SERPER_MAX_PAGES : pagesForResults(q.maxResults, cfg.SERPER_MAX_PAGES, PAGE_SIZE);
+    const scope = q.scope ?? "nearby";
+    // Over a whole region the pages are spread across its cities, not spent on the largest one.
+    const perQuery = !fill ? pagesForResults(q.maxResults, cfg.SERPER_MAX_PAGES, PAGE_SIZE) : scope === "region" ? Math.min(REGION_PAGES_PER_CITY, cfg.SERPER_MAX_PAGES) : cfg.SERPER_MAX_PAGES;
     const pageCeiling = fill ? needed * FILL_PAGE_FACTOR : Number.MAX_SAFE_INTEGER;
-    // The towns around are looked at only for a whole-city search: a distance the person set is kept to.
+    // Where else it looks, in order, depends on the reach of the search: the towns around the city, or the
+    // other cities of the region, largest first. A distance the person set, or "this city only", is kept to.
     const places: { area: ResolvedArea; city: string | null; region: string | null }[] = [{ area, city: q.city ?? null, region: q.region ?? null }];
-    if (fill && wholeCity && q.city) {
-      for (const town of townsAround(q.country, q.region ?? null, q.city)) {
+    if (fill && wholeCity && q.city && scope !== "city") {
+      for (const town of scope === "region" ? citiesOfRegion(q.country, q.region ?? null, q.city) : townsAround(q.country, q.region ?? null, q.city)) {
         try {
           places.push({ area: await resolveSearchArea({ ...q, city: town.name, region: town.region ?? q.region, lat: null, lng: null, area: undefined }, opts?.signal, { offline: true }), city: town.name, region: town.region ?? q.region ?? null });
         } catch {

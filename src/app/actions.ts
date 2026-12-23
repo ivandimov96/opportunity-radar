@@ -86,8 +86,11 @@ export async function createSearch(_prev: CreateSearchState, fd: FormData): Prom
   // The offer as it stands now: what every business of these searches is researched and written to for,
   // whatever is changed in Settings afterwards.
   const pinSettings = await getSettings();
-  for (const { values: v, filters, name } of runs) {
+  // Several cities are several searches, started and shown as one.
+  const groupId = runs.length > 1 ? newId() : null;
+  for (const { values: v, filters: own, name } of runs) {
     const id = newId();
+    const filters = groupId ? { ...own, groupId } : own;
     const offerVersionId = await snapshotOffer(pinSettings, filters.offerId);
     await db
       .insert(searches)
@@ -95,7 +98,7 @@ export async function createSearch(_prev: CreateSearchState, fd: FormData): Prom
     await enqueueJob("discover_search", { searchId: id }, { idempotencyKey: `discover:${id}` });
     ids.push(id);
   }
-  redirect(ids.length === 1 ? `/searches/${ids[0]}` : `/searches?ok=${encodeURIComponent(`${ids.length} searches started, one per city.`)}`);
+  redirect(groupId ? `/searches/group/${groupId}` : `/searches/${ids[0]}`);
 }
 
 export async function rerunSearch(fd: FormData) {
