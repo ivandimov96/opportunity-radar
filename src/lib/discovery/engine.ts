@@ -397,7 +397,7 @@ export async function runDiscovery(db: Db, search: SearchRow, opts: RunOptions =
   const errors: string[] = [];
   const startedAt = Date.now();
   const note = (m: string) => stats.notes!.push(m);
-  const query: DiscoveryQuery = { industry: search.industry, customCategory: filters.customCategory ?? search.categoryQuery ?? null, categoryQuery: search.categoryQuery, keywords: search.keywords, country: search.country, region: search.region, city: search.city, maxResults: search.maxResults, requireWebsite: search.requireWebsite, segments: filters.segments, areaMode: filters.areaMode, radiusKm: filters.radiusKm, lat: filters.centerLat ?? null, lng: filters.centerLon ?? null };
+  const query: DiscoveryQuery = { industry: search.industry, customCategory: filters.customCategory ?? search.categoryQuery ?? null, categoryQuery: search.categoryQuery, keywords: search.keywords, country: search.country, region: search.region, city: search.city, maxResults: search.maxResults, requireWebsite: search.requireWebsite, segments: filters.segments, areaMode: filters.areaMode, scope: filters.scope, radiusKm: filters.radiusKm, lat: filters.centerLat ?? null, lng: filters.centerLon ?? null };
 
   // ---- 0. Providers to run: future ones are refused here, before any call.
   const selected = (search.providers as DiscoveryProviderKey[]).filter((k) => k !== "csv");

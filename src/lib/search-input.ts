@@ -8,7 +8,7 @@ import { z } from "zod";
 import { distanceText } from "@/lib/distance";
 import type { SearchFilters } from "@/db/schema";
 import { getPlaybook } from "@/lib/industries";
-import { listCountries, listRegions } from "@/lib/geo/world";
+import { countryName as countryNameOf, listCountries, listRegions, regionName as regionNameOf } from "@/lib/geo/world";
 import { PROVIDERS } from "@/lib/discovery";
 import { resolveCategories } from "@/lib/discovery/taxonomy";
 
@@ -43,6 +43,7 @@ export const SearchInput = z
     region: z.string().trim().max(80).optional(),
     city: z.string().trim().max(80).optional(),
     areaMode: z.enum(["area", "radius"]).default("area"),
+    scope: z.enum(["city", "nearby", "region"]).default("nearby"),
     centerLat: z.coerce.number().min(-90).max(90).nullable().default(null),
     centerLon: z.coerce.number().min(-180).max(180).nullable().default(null),
     radiusKm: z.coerce.number().min(1, "Radius must be at least 1 km").max(100, "Radius must be at most 100 km (62 miles)").default(DEFAULT_FILTERS.radiusKm),
@@ -116,6 +117,7 @@ export function rawSearchValues(fd: FormData) {
     region: str(fd, "region"),
     city: str(fd, "city"),
     areaMode: (str(fd, "areaMode") || "area") as "area" | "radius",
+    scope: (str(fd, "scope") || "nearby") as "city" | "nearby" | "region",
     centerLat: str(fd, "centerLat"),
     centerLon: str(fd, "centerLon"),
     radiusKm: str(fd, "radiusKm") || String(DEFAULT_FILTERS.radiusKm),
@@ -165,10 +167,10 @@ export function parseSearchForm(fd: FormData): { ok: true; values: SearchInputVa
   }
   const v = parsed.data;
   const playbook = getPlaybook(v.industry);
-  const where = v.areaMode === "radius" && v.city ? `${distanceText(v.radiusKm, v.country)} around ${v.city}` : [v.city, v.region].filter(Boolean).join(", ") || v.country;
+  const where = v.scope === "region" ? (v.region ? regionNameOf(v.country, v.region) : countryNameOf(v.country)) : v.areaMode === "radius" && v.city ? `${distanceText(v.radiusKm, v.country)} around ${v.city}` : [v.city, v.region].filter(Boolean).join(", ") || v.country;
   const segs = v.segments.length && v.segments.length < playbook.segments.length ? ` (${v.segments.map((k) => playbook.segments.find((s) => s.key === k)?.label ?? k).join(", ")})` : "";
   const name = v.name || `${playbook.key === "generic" && v.customCategory ? v.customCategory : playbook.label}${segs} · ${where}`;
-  const filters: SearchFilters = { segments: v.segments, areaMode: v.areaMode, radiusKm: v.radiusKm, requirePhone: v.requirePhone, excludeChains: v.excludeChains, skipKnown: v.skipKnown, minLeadScore: v.minLeadScore, autoInvestigateLimit: v.autoInvestigateLimit, centerLat: v.centerLat, centerLon: v.centerLon, customCategory: v.customCategory ?? null, autoSave: v.autoSave, minReviews: v.minReviews, minRating: v.minRating, ...(v.offerId && v.offerId !== "main" ? { offerId: v.offerId } : {}), ...(v.lookFor ? { lookFor: v.lookFor } : {}), ...(v.fitCheck ? { fitCheck: true, criteria: v.criteria } : {}) };
+  const filters: SearchFilters = { segments: v.segments, areaMode: v.areaMode, radiusKm: v.radiusKm, requirePhone: v.requirePhone, excludeChains: v.excludeChains, skipKnown: v.skipKnown, minLeadScore: v.minLeadScore, autoInvestigateLimit: v.autoInvestigateLimit, centerLat: v.centerLat, centerLon: v.centerLon, customCategory: v.customCategory ?? null, autoSave: v.autoSave, minReviews: v.minReviews, minRating: v.minRating, ...(v.offerId && v.offerId !== "main" ? { offerId: v.offerId } : {}), ...(v.lookFor ? { lookFor: v.lookFor } : {}), ...(v.fitCheck ? { fitCheck: true, criteria: v.criteria } : {}), ...(v.scope !== "nearby" ? { scope: v.scope } : {}) };
   return { ok: true, values: v, filters, name };
 }
 

@@ -1623,3 +1623,22 @@ postings as further sources, and the prices of those.
 Not proven: `screen-1` ran live once (30 websites, 3 fit, all three right by reading); pages 4 and 5 of the
 map source and the nearby towns have not been needed by a live search yet. The page a check reads is not
 reused by the research that follows.
+
+## D90. The number of a search is one total over an area, and the page asks for requirements, not exclusions (2026-12-23)
+
+Later the same day as D89, from the founder's use of the page.
+
+Decided:
+- The number asked for is the total of the whole search. A search covers an area, set by its reach
+  (`filters.scope`): this city only; the city and the towns around it (the default); or the whole state or
+  country, where it starts in the largest city and goes down the list, two pages a city
+  (`citiesOfRegion`, `src/lib/discovery/google-maps.ts`). The page limit of D89 holds over all of it.
+- The page no longer offers several cities picked by hand, each a search of its own: a 9-city search with
+  research on queued 76 research jobs from one press. The server still accepts them (`moreCities`), ties
+  them together (`filters.groupId`) and shows them as one (`/searches/group/<id>`).
+- The fit check of D89 is not offered on the page. It stays in the engine (`filters.fitCheck`) and its tests.
+- What a business must have is one group, "Requirements" (website, phone number, independent, a least
+  number of reviews as a number, stars), every line the same kind of choice. No switch whose "on" means
+  "leave out".
+
+Not proven: the reach over a whole state has not run live.

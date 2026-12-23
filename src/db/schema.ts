@@ -289,6 +289,14 @@ export type SearchFilters = {
    */
   fitCheck?: boolean;
   criteria?: { text: string; must: boolean }[];
+  /**
+   * How far the search reaches when it works towards its number: only the city, the city and the towns
+   * around it (the default), or the whole region, largest cities first (the city of the search is then
+   * where it starts). The number asked for is the total over all of it.
+   */
+  scope?: "city" | "nearby" | "region";
+  /** Started together with other searches, one per city: they are shown as one (/searches/group/<id>). */
+  groupId?: string;
   /** Keep only listings with at least this many reviews / this rating (0 or absent = no limit). A listing without the figure does not pass a limit. */
   minReviews?: number;
   minRating?: number;

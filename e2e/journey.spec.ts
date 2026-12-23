@@ -453,11 +453,11 @@ test("end-to-end journey: review, approve, send, pipeline", async ({ page }) => 
   await expect(page.locator("#autopilot input[name=sendMode][value=manual]")).toBeChecked();
 });
 
-test("finding businesses: a filter panel with every setting, no cost, and research only when asked", async ({ page }) => {
+test("finding businesses: a filter panel with every setting, one total number, an area to cover, and research only when asked", async ({ page }) => {
   await page.goto("/searches/new");
   await expect(page.getByRole("heading", { name: "Find businesses" })).toBeVisible();
   // Every group of settings is there; a closed one says what is set.
-  for (const group of ["Business type", "Location", "Results", "Quality", "Leave out", "Fit check", "Research", "Details"]) await expect(page.getByRole("button", { name: new RegExp(`^${group}`) })).toBeVisible();
+  for (const group of ["Business type", "Location", "Results", "Requirements", "Research", "Details"]) await expect(page.getByRole("button", { name: new RegExp(`^${group}`) })).toBeVisible();
   await expect(page.getByRole("button", { name: /^Research/ })).toContainText("List only");
   // No list of sources, no cost, no credits.
   await expect(page.getByText(/Expected cost|search credits/)).toHaveCount(0);
@@ -465,7 +465,7 @@ test("finding businesses: a filter panel with every setting, no cost, and resear
   await expect(page.getByRole("button", { name: "Find businesses" })).toBeDisabled();
   // Business type starts from the last search (a ready-made type, with its sub-categories); any kind can be typed or chosen.
   const kind = page.getByLabel("Kind of business");
-  const city = page.locator('input[name="city"]');
+  const hidden = (name: string) => page.locator(`input[type="hidden"][name="${name}"]`);
   await expect(kind).toHaveValue(/automotive repair/i);
   await page.getByRole("button", { name: /Tire shops/ }).click();
   await expect(page.locator('input[name="segments"]')).toHaveCount(1);
@@ -482,60 +482,59 @@ test("finding businesses: a filter panel with every setting, no cost, and resear
   await page.getByLabel("Search the categories").fill("alpaca trekking");
   await page.getByRole("button", { name: "Use “alpaca trekking”" }).click();
   await expect(kind).toHaveValue("alpaca trekking");
-  await kind.fill("sign makers");
-  await expect(page.locator('input[name="customCategory"]')).toHaveValue("sign makers");
-  // Location: a city one press away, and its state comes with it; a name typed but not picked is flagged.
-  await page.getByLabel("Largest cities").getByRole("button", { name: "Chicago" }).click();
-  await expect(city).toHaveValue("Chicago");
-  await expect(page.locator('select[name="region"]')).toHaveValue("IL");
-  await expect(page.locator('input[name="centerLat"]')).not.toHaveValue("");
-  await page.locator('select[name="region"]').selectOption("");
-  await city.fill("Minneap");
-  await expect(page.getByText("Pick it from the list.")).toBeVisible();
-  await page.getByRole("option", { name: /Minneapolis/ }).first().click();
-  await expect(page.locator('select[name="region"]')).toHaveValue("MN");
-  // The same kind in a city searched before is said; another kind there is not a repeat.
   await kind.fill("automotive repair");
-  await page.locator('select[name="region"]').selectOption("TX");
-  await page.getByLabel("Largest cities").getByRole("button", { name: "Austin" }).click();
+  await expect(hidden("customCategory")).toHaveValue("automotive repair");
+  // Location is an area. Without a city: the whole country, then a whole state, largest cities first.
+  await expect(page.getByText(/All of United States, largest cities first/)).toBeVisible();
+  await expect(hidden("scope")).toHaveValue("region");
+  await page.locator("#regionPick").selectOption("TX");
+  await expect(page.getByText(/All of Texas, largest cities first: Houston/)).toBeVisible();
+  await expect(hidden("city")).toHaveValue("Houston");
+  await expect(hidden("region")).toHaveValue("TX");
+  // With a city: how far it reaches is a choice, and a city searched before is said.
+  const city = page.locator("#city");
+  await city.fill("Aust");
+  await expect(page.getByText("Pick it from the list.")).toBeVisible();
+  await page.getByRole("option", { name: /Austin/ }).first().click();
+  await expect(hidden("city")).toHaveValue("Austin");
+  await expect(hidden("centerLat")).not.toHaveValue("");
+  await expect(hidden("scope")).toHaveValue("nearby");
   await expect(page.getByText(/Searched .*Only businesses you do not have yet are added\./)).toBeVisible();
-  await kind.fill("sign makers");
-  await expect(page.getByText(/Only businesses you do not have yet are added/)).toHaveCount(0);
-  // Area and more cities.
-  await page.getByRole("radio", { name: "Around the center" }).click();
-  await expect(page.locator('input[name="areaMode"]')).toHaveValue("radius");
-  await page.getByLabel("Also search").getByRole("button", { name: /Houston/ }).click();
-  await expect(page.locator('input[name="moreCities"]')).toHaveValue(/Houston/);
-  await expect(page.getByRole("button", { name: "Find in 2 cities" })).toBeVisible();
-  // Results: 20 to 100.
+  await page.getByRole("radio", { name: "This city" }).click();
+  await expect(hidden("scope")).toHaveValue("city");
+  await page.getByRole("radio", { name: "By distance" }).click();
+  await expect(hidden("areaMode")).toHaveValue("radius");
+  await expect(page.getByRole("radiogroup", { name: "Distance" })).toBeVisible();
+  await page.getByRole("button", { name: "Whole state" }).click();
+  await expect(hidden("scope")).toHaveValue("region");
+  // Results: one total, 20 to 100.
   await page.getByRole("button", { name: /^Results/ }).click();
   await expect(page.getByRole("radiogroup", { name: "Businesses to find" }).getByRole("radio")).toHaveText(["20", "40", "60", "80", "100"]);
   await page.getByRole("radio", { name: "100", exact: true }).click();
-  await expect(page.locator('input[name="maxResults"]')).toHaveValue("100");
-  // Quality and what to leave out.
-  await page.getByRole("button", { name: /^Quality/ }).click();
-  await page.getByRole("radio", { name: "20+" }).click();
-  await expect(page.locator('input[name="minReviews"]')).toHaveValue("20");
-  await page.getByRole("radio", { name: "4★+", exact: true }).click();
-  await expect(page.locator('input[name="minRating"]')).toHaveValue("4");
-  await page.getByRole("button", { name: /^Leave out/ }).click();
-  const noSite = page.getByRole("switch", { name: "Leave out businesses without a website" });
-  const before = await noSite.getAttribute("aria-checked");
-  await noSite.click();
-  await expect(noSite).toHaveAttribute("aria-checked", before === "true" ? "false" : "true");
+  await expect(hidden("maxResults")).toHaveValue("100");
+  await expect(page.getByLabel("Size of the search")).toContainText("100");
+  // Requirements: the same kind of choice on every line, and a number for the reviews.
+  await page.getByRole("button", { name: /^Requirements/ }).click();
+  await page.getByRole("radiogroup", { name: "Website" }).getByRole("radio", { name: "Required" }).click();
+  await expect(hidden("requireWebsite")).toHaveValue("on");
+  await page.getByRole("radiogroup", { name: "Chains" }).getByRole("radio", { name: "Any" }).click();
+  await expect(hidden("excludeChains")).toHaveValue("off");
+  await page.getByLabel("Minimum number of reviews").fill("30");
+  await expect(hidden("minReviews")).toHaveValue("30");
+  await page.getByRole("button", { name: "More reviews" }).click();
+  await expect(hidden("minReviews")).toHaveValue("35");
+  await page.getByRole("radiogroup", { name: "Rating" }).getByRole("radio", { name: "4+", exact: true }).click();
+  await expect(hidden("minRating")).toHaveValue("4");
   // A search only lists unless research is switched on; the panel on the right repeats the whole search.
-  await expect(page.locator('input[name="autoInvestigate"]')).toHaveValue("off");
-  await expect(page.locator('input[name="fitCheck"]')).toHaveValue("off");
+  await expect(hidden("autoInvestigate")).toHaveValue("off");
   const summary = page.getByLabel("Your search");
-  await expect(summary).toContainText("sign makers");
-  await expect(summary).toContainText("Up to 100 in each city");
-  await expect(summary).toContainText("20+ reviews · 4★ or better");
+  await expect(summary).toContainText("automotive repair");
+  await expect(summary).toContainText("All of Texas");
+  await expect(summary).toContainText("at least 35 reviews · 4+ stars");
   await expect(summary).toContainText("List only");
-  // Any country: the city list follows it.
+  // Any country: the states follow it.
   await page.locator('select[name="country"]').selectOption("DE");
-  await expect(city).toHaveValue("");
-  await city.fill("Münch");
-  await expect(page.getByRole("option", { name: /Munich|München/ }).first()).toBeVisible();
+  await expect(page.locator("#regionPick option", { hasText: "Bavaria" })).toHaveCount(1);
 });
 
 test("loading: the radar greets on arrival only; the dashboard and the to-do list show their outline", async ({ page, context }) => {

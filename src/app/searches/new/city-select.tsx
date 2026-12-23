@@ -24,7 +24,7 @@ export interface Suggestion {
 
 export const fmtPop = (n: number) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
 
-export function CitySelect({ country, region, defaultValue, defaultCenter, hasError, disabled, onPick, onText, regionLabel, note }: { country: string; region: string | null; defaultValue: string; defaultCenter?: { lat: number; lon: number } | null; hasError?: boolean; disabled?: boolean; onPick?: (s: Suggestion | null) => void; onText?: (text: string) => void; regionLabel?: (code: string | null) => string; /** A short remark per suggestion (e.g. "searched 3 days ago"). */ note?: (s: Suggestion) => string | null }) {
+export function CitySelect({ country, region, defaultValue, defaultCenter, hasError, disabled, onPick, onText, regionLabel, note, adder = false, fieldless = false }: { /** The field sends nothing itself: whoever uses it sends the city. */ fieldless?: boolean; /** Used to add cities to a list kept elsewhere: the field sends nothing itself and empties after a pick. */ adder?: boolean; country: string; region: string | null; defaultValue: string; defaultCenter?: { lat: number; lon: number } | null; hasError?: boolean; disabled?: boolean; onPick?: (s: Suggestion | null) => void; onText?: (text: string) => void; regionLabel?: (code: string | null) => string; /** A short remark per suggestion (e.g. "searched 3 days ago"). */ note?: (s: Suggestion) => string | null }) {
   const [value, setValue] = useState(defaultValue);
   const [items, setItems] = useState<Suggestion[]>([]);
   const [open, setOpen] = useState(false);
@@ -71,10 +71,11 @@ export function CitySelect({ country, region, defaultValue, defaultCenter, hasEr
     timer.current = setTimeout(() => fetchItems(v), 120);
   };
   const pick = (s: Suggestion) => {
-    setValue(s.name);
-    setCenter({ lat: s.lat, lon: s.lon });
+    setValue(adder ? "" : s.name);
+    setCenter(adder ? null : { lat: s.lat, lon: s.lon });
     setOpen(false);
     onPick?.(s);
+    if (adder) onText?.("");
   };
 
   return (
@@ -82,10 +83,10 @@ export function CitySelect({ country, region, defaultValue, defaultCenter, hasEr
       <input
         className={`input ${hasError ? "border-bad" : ""}`}
         id="city"
-        name="city"
+        name={adder || fieldless ? undefined : "city"}
         value={value}
         disabled={disabled}
-        placeholder={country ? "Start typing a city" : "Choose a country first"}
+        placeholder={country ? (adder ? "Add a city" : "Start typing a city") : "Choose a country first"}
         autoComplete="off"
         role="combobox"
         aria-expanded={open && items.length > 0}
@@ -116,8 +117,12 @@ export function CitySelect({ country, region, defaultValue, defaultCenter, hasEr
           } else if (e.key === "Escape") setOpen(false);
         }}
       />
-      <input type="hidden" name="centerLat" value={center?.lat ?? ""} />
-      <input type="hidden" name="centerLon" value={center?.lon ?? ""} />
+      {!adder && !fieldless && (
+        <>
+          <input type="hidden" name="centerLat" value={center?.lat ?? ""} />
+          <input type="hidden" name="centerLon" value={center?.lon ?? ""} />
+        </>
+      )}
       {open && country && (items.length > 0 || loading) && (
         <ul id={listId} role="listbox" className="absolute z-20 mt-1 w-full max-h-64 overflow-auto rounded-[var(--radius-sm)] border border-line bg-surface shadow-lg text-sm">
           {items.map((s, i) => (

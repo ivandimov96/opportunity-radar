@@ -34,6 +34,8 @@ export interface DiscoveryQuery {
   /** Playbook segment keys; empty = all. */
   segments?: string[];
   areaMode?: "area" | "radius";
+  /** How far a search asked to fill its number reaches: the city, the city and the towns around it (default), or the region's cities. */
+  scope?: "city" | "nearby" | "region";
   radiusKm?: number;
   lat?: number | null;
   lng?: number | null;

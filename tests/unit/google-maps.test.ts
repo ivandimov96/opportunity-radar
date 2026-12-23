@@ -6,7 +6,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { resetEnv, useTempDb } from "../helpers";
-import { _setSerperFetch, fetchMapsPage, googleMapsProvider, googleQueriesFor, mapPosition, resultToCandidate, splitAddress, townsAround, zoomFor, type SerperPlace } from "@/lib/discovery/google-maps";
+import { _setSerperFetch, fetchMapsPage, googleMapsProvider, googleQueriesFor, mapPosition, citiesOfRegion, resultToCandidate, splitAddress, townsAround, zoomFor, type SerperPlace } from "@/lib/discovery/google-maps";
 import { findPlace } from "@/lib/geo/world";
 import { usageTotal } from "@/lib/discovery/usage";
 import { ProviderError } from "@/lib/discovery/types";
@@ -181,6 +181,27 @@ describe("google maps provider (Serper)", () => {
     const kept = await googleMapsProvider.discover(query({ maxResults: 20 }), { enough: async () => false });
     expect(kept.fill).toMatchObject({ stopped: "exhausted", places: ["Austin"] });
     expect(calls.every((c) => !String(c.body.q).includes(town.name))).toBe(true);
+  });
+
+  it("over a whole state, starts in its largest city and goes down the list, two pages a city, until the total is reached", async () => {
+    const next = citiesOfRegion("US", "TX", "Houston");
+    expect(next.length).toBeGreaterThan(3);
+    expect(next.map((c) => c.name)).not.toContain("Houston");
+    transport((body) => {
+      const town = [{ name: "Houston", region: "TX" }, ...next].find((c) => String(body.q).includes(`in ${c.name},`))!;
+      const at = findPlace("US", "TX", town.name)!;
+      const p = Number(body.page ?? 1);
+      return json(200, page(Array.from({ length: 20 }, (_, i) => listing(i, { placeId: `ChIJ-${town.name}-${p}-${i}`, latitude: at.lat, longitude: at.lon }))));
+    });
+    // One hundred in all: five pages are needed, and no city gives more than two.
+    const r = await googleMapsProvider.discover(query({ city: "Houston", maxResults: 100, areaMode: "area", radiusKm: undefined, lat: null, lng: null, scope: "region" }), { enough: async (found) => found.length >= 100 });
+    expect(r.candidates).toHaveLength(100);
+    expect(r.fill).toMatchObject({ pagesRead: 5, stopped: "reached", places: ["Houston", next[0].name, next[1].name] });
+    // "This city only" stays in the city.
+    await useTempDb();
+    calls.length = 0;
+    const only = await googleMapsProvider.discover(query({ city: "Houston", maxResults: 100, areaMode: "area", radiusKm: undefined, lat: null, lng: null, scope: "city" }), { enough: async () => false });
+    expect(only.fill!.places).toEqual(["Houston"]);
   });
 
   it("refuses to fetch once the credit budget is reached, and keeps what it has when the budget runs out mid-search", async () => {
